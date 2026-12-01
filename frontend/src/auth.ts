@@ -5,6 +5,7 @@ export interface StudioUser {
   role: string;
   is_admin: boolean;
   hosted?: boolean;
+  nandou_bound?: boolean;
 }
 
 export interface AuthSnapshot { user: StudioUser | null; admin_entry: boolean }

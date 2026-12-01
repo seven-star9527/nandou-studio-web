@@ -1,0 +1,47 @@
+name: CI & Auto-Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify gateway syntax & SSO binding ledger
+        run: |
+          python -m py_compile gateway/*.py
+          python -m unittest discover -s gateway/tests -p "test_*.py"
+
+      - name: Set up pnpm & Node.js 22
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Studio frontend
+        working-directory: frontend
+        run: |
+          pnpm --ignore-workspace install --frozen-lockfile
+          pnpm --ignore-workspace build
+
+  deploy-gpu-host:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_STUDIO_AUTO_DEPLOY == 'true'
+    needs: verify
+    runs-on: [self-hosted, windows, nandou-studio]
+    steps:
+      - name: Pull main & update Studio without uploading zip
+        shell: pwsh
+        run: |
+          & "$env:NANDOU_STUDIO_ROOT\scripts\Update-StudioFromMain.ps1" -RestartGateway
