@@ -25,18 +25,16 @@ jobs:
       - name: Set up pnpm & Node.js 22
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Build Studio frontend
         working-directory: frontend
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          pnpm --ignore-workspace install --frozen-lockfile
+          pnpm --ignore-workspace build
 
   deploy-gpu-host:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_STUDIO_AUTO_DEPLOY == 'true'
