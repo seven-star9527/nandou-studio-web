@@ -3,7 +3,7 @@ import { agentRequest } from './agent-api';
 import { checkImageBatch } from './image-upload-limits';
 import { readReferenceImage } from './task-references';
 
-export interface WorkImage { url: string; name: string; width?: number; height?: number }
+export interface WorkImage { url: string; name: string; width?: number; height?: number; kind?: 'image' | 'video' }
 export const toolNames = {cutout: '透明底抠图', retouch: '主图精修', upscale: '高清放大'};
 export type QuickTool = keyof typeof toolNames;
 export interface SubjectMark { x:number; y:number; mode:'keep'|'remove' }

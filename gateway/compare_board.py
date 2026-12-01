@@ -110,7 +110,7 @@ class CompareBoard:
         if card.get('generationId') and not card.get('url'):
             task = self.store.task(card['generationId'])
             card['generationStatus'] = 'unknown'
-            if task and task['owner_id'] == user['id'] and not task['hidden_at']:
+            if task and task['owner_id'] == user['id'] and task['kind'] != 'video' and not task['hidden_at']:
                 card['generationStatus'] = task['status']
                 result = self.store.one('SELECT url FROM artifacts WHERE task_id=? AND owner_id=? ORDER BY created_at LIMIT 1',
                                         (task['id'], user['id']))

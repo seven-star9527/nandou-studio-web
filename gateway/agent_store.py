@@ -40,7 +40,7 @@ class AgentStore:
         return cid
 
     def chat(self, cid, user, write=False):
-        row = self.store.one("SELECT c.*,u.email owner_email FROM agent_chats c JOIN users u ON u.id=c.owner_id WHERE c.id=?", (cid,))
+        row = self.store.one("SELECT c.*,u.email owner_email FROM agent_chats c JOIN users u ON u.id=c.owner_id WHERE c.id=? AND u.role!='retired'", (cid,))
         if not row:
             return None
         if write:
@@ -50,7 +50,7 @@ class AgentStore:
     def listing(self, user, all_users=False):
         clause = "1=1" if all_users and user["role"] == "admin" else "c.owner_id=? AND c.hidden_at IS NULL"
         args = () if all_users and user["role"] == "admin" else (user["id"],)
-        chats = self.store.all("SELECT c.*,u.email owner_email,(SELECT status FROM agent_turns WHERE chat_id=c.id ORDER BY created_at DESC LIMIT 1) status FROM agent_chats c JOIN users u ON c.owner_id=u.id WHERE " + clause + " ORDER BY c.updated_at DESC LIMIT 100", args)
+        chats = self.store.all("SELECT c.*,u.email owner_email,(SELECT status FROM agent_turns WHERE chat_id=c.id ORDER BY created_at DESC LIMIT 1) status FROM agent_chats c JOIN users u ON c.owner_id=u.id WHERE u.role!='retired' AND (" + clause + ") ORDER BY c.updated_at DESC LIMIT 100", args)
 
         if not chats:
             return chats

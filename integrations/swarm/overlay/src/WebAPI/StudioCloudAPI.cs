@@ -53,7 +53,10 @@ public static partial class StudioCloudAPI
         JObject caps = Capabilities;
         caps["provider"] = "apimart";
         caps["studioCreditGuard"] = 1;
-        caps["configured"] = Key().Length > 0 || OfficialKeys().Length > 0;
+        bool geminiConfigured = GeminiKey(GeminiImageModel).Length > 0;
+        caps["configured"] = Key().Length > 0 || OfficialKeys().Length > 0 || geminiConfigured;
+        if (geminiConfigured && (caps["models"] as JArray)?.OfType<JObject>().FirstOrDefault(model => (string)model["id"] == GeminiImageModel) is JObject gemini)
+            gemini["maxReferences"] = GeminiMaxReferences;
         string models = Path.Combine(Root, "models/qwen-image-2.1");
         bool commonReady = File.Exists(Path.Combine(models, "text_encoders/qwen3vl_8b_int8_convrot.safetensors")) && File.Exists(Path.Combine(models, "vae/qwen_image_2.1_vae_bf16.safetensors"));
         caps["localReadiness"] = new JObject
@@ -266,6 +269,7 @@ public static partial class StudioCloudAPI
         catch (Exception e) when (e is ArgumentException or FormatException) { return Error(e.Message); }
         bool officialOnly = (bool?)rawInput["studio_official_only"] == true;
         string key = officialOnly ? "" : Key();
+        string geminiKey = GeminiKey((string)body["model"]);
         string[] keys = CanUseOfficial(body, rawInput) ? OfficialKeys() : [];
         var gate = Lock(user, id);
         await gate.WaitAsync();
@@ -275,19 +279,30 @@ public static partial class StudioCloudAPI
             string fingerprint = RequestFingerprint(rawInput);
             JObject record = Read(user, id);
             if (record is not null) return (string)record["fingerprint"] == fingerprint ? Public(record) : Error("同一request_id不能用于不同请求");
-            if (keys.Length == 0 && key.Length == 0) return officialOnly
+            if (geminiKey.Length == 0 && keys.Length == 0 && key.Length == 0) return officialOnly
                 ? Error("可用积分不足，且当前模型没有官方直连通道。", "credit_limit")
                 : Error("此模型或格式尚未配置可用的生图密钥", "cloud_not_configured");
+            string geminiRequest = null;
+            if (geminiKey.Length > 0)
+            {
+                try { geminiRequest = GeminiRequestBody(body, rawInput["reference_images"] as JArray ?? []); }
+                catch (ArgumentException e) { return Error(e.Message); }
+            }
             record = new() { ["request_id"] = id, ["fingerprint"] = fingerprint, ["status"] = "uploading", ["model"] = body["model"], ["prompt"] = body["prompt"], ["operation"] = rawInput["operation"], ["parameters"] = body.DeepClone(), ["reference_count"] = (rawInput["reference_images"] as JArray)?.Count ?? 0, ["created_utc"] = DateTime.UtcNow.ToString("o"), ["images"] = new JArray() };
+            if (geminiRequest is not null) record["billing_provider"] = "google";
             Save(user, record);
-            if (keys.Length > 0)
+            if (geminiRequest is not null || keys.Length > 0)
             {
                 // The worker owns this lock through delivery. Polls can read its durable snapshot.
                 var initial = Public(record);
                 handedOff = true;
                 _ = Task.Run(async () =>
                 {
-                    try { await RunOfficialPool(session, user, rawInput, body, record, keys, key); }
+                    try
+                    {
+                        if (geminiRequest is not null) await RunGeminiImages(OfficialClient, user, record, geminiKey, geminiRequest);
+                        else await RunOfficialPool(session, user, rawInput, body, record, keys, key);
+                    }
                     catch
                     {
                         record["status"] = "outcome_unknown";

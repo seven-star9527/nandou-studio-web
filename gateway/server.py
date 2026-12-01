@@ -26,6 +26,9 @@ from .official_usage import official_usage
 from .image_preview import svg_headers, preview_path
 from .agent import CreativeAgent
 from .workbench import Workbench, private_history
+from .video_studio import VideoStudio
+from .provider_balances import ProviderBalances
+from .task_purge import PurgeError, purge_task
 from .image_uploads import ImageUploadError, check_upload_batch, generation_references
 from .task_references import reference_directory, save_task_references, task_references
 from . import ai_retouch
@@ -111,19 +114,21 @@ def public_user(user):
 
 
 class Gateway:
-    def __init__(self, root, database, upstream="http://127.0.0.1:7802", reconcile_interval=15, trusted_proxy=None):
+    def __init__(self, root, database, upstream="http://127.0.0.1:7802", reconcile_interval=15, trusted_proxy=None, video_local=False, video_env=None, swarm_root=None, video_simulation=False, video_enabled=False):
         self.root = Path(root).resolve()
+        bundled_swarm = self.root / 'server/SwarmUI'
+        self.swarm_root = Path(swarm_root).resolve() if swarm_root else bundled_swarm
         self.trusted_proxy = trusted_proxy
         self.public_login_attempts = deque()
         self.store = Store(database)
-        catalog = self.root / 'server/SwarmUI/Data/StudioCloudModels.json'
+        catalog = self.swarm_root / 'Data/StudioCloudModels.json'
         if not catalog.is_file():
             catalog = Path(__file__).resolve().parents[1] / 'integrations/swarm/overlay/Data/StudioCloudModels.json'
         self.models = ModelManagement(self.store, json.loads(catalog.read_text(encoding='utf-8-sig'))['models'])
         self.upstream = upstream.rstrip("/")
-        self.output = self.root / "server/SwarmUI/Output"
-        self.results = self.root / "server/SwarmUI/src/wwwroot/studio-results"
-        self.static = self.root / "server/SwarmUI/src/wwwroot/studio"
+        self.output = self.swarm_root / 'Output'
+        self.results = self.swarm_root / 'src/wwwroot/studio-results'
+        self.static = bundled_swarm / 'src/wwwroot/studio'
         self.client = None
         self.sessions = {}
         self.session_locks = defaultdict(asyncio.Lock)
@@ -133,6 +138,9 @@ class Gateway:
         self.agent = CreativeAgent(self)
         self.polisher = PromptPolisher(self)
         self.workbench = Workbench(self)
+        self.video = VideoStudio(self, video_local or video_enabled, video_env or self.root / '.env', video_simulation,
+                                 local_only=not video_enabled)
+        self.balances = ProviderBalances(self)
         self.retouch_workers={}
         self.retouch_limit=asyncio.Semaphore(1)
         self.store.db.execute("""CREATE TABLE IF NOT EXISTS ai_retouch_jobs(
@@ -197,7 +205,11 @@ class Gateway:
         except (ValueError, json.JSONDecodeError):
             response = error("请求参数无效。")
         except (asyncio.TimeoutError, ConnectionError, ClientError):
-            response = error("后端响应未确认，请刷新记录核对；不会自动重提任务。", 502, "outcome_unknown")
+            api = request.path.removeprefix('/API/') if request.path.startswith('/API/') else ''
+            if api in (READ_APIS - {'PolishStudioPrompt'}) | {'GetNewSession', 'ListImages', 'GetStudioCloudTask', 'ListStudioCloudTasks'}:
+                response = error('图像后端暂时无法访问，请检查连接后刷新。', 503, 'image_service_unavailable')
+            else:
+                response = error('后端响应未确认，请刷新记录核对；不会自动重提任务。', 502, 'outcome_unknown')
         if not isinstance(response, web.WebSocketResponse):
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["Referrer-Policy"] = "same-origin"
@@ -212,9 +224,12 @@ class Gateway:
         with self.store.db:
             self.store.db.execute("UPDATE tasks SET status='outcome_unknown' WHERE kind='local' AND status NOT IN ('completed','failed','cancelled','interrupted','queued')")
         self.local_queue.start()
+        self.video.start()
         self.poller = asyncio.create_task(self.reconcile_loop())
 
     async def cleanup(self, app):
+        await self.balances.close()
+        await self.video.close()
         if self.retouch_workers:
             await asyncio.gather(*list(self.retouch_workers.values()),return_exceptions=True)
         if self.workbench.running:
@@ -263,13 +278,15 @@ class Gateway:
             return await self.auth(request)
         if not user:
             return error("请先登录。", 401, "authentication_required")
+        if path.startswith("/studio-agent/workbench/video/"):
+            return await self.video.route(request, user, path.removeprefix("/studio-agent/workbench/video/"))
         if path.startswith("/studio-agent/workbench/"):
             return await self.workbench.route(request, user, path.removeprefix("/studio-agent/workbench/"))
         if path.startswith("/studio-agent/"):
             return await self.agent.route(request, user)
         if path.startswith('/studio-references/') and request.method in {'GET', 'HEAD'}:
             parts = http_parts(request)
-            if len(parts) != 3 or not self.store.task_visible(self.store.task(parts[1]), user):
+            if len(parts) != 3 or not self.task_visible_from(request, parts[1]):
                 raise web.HTTPNotFound()
             entries = task_references(self.root, parts[1])
             if not any(entry['url'] == '/' + '/'.join(parts) for entry in entries):
@@ -277,6 +294,8 @@ class Gateway:
             target = reference_directory(self.root, parts[1]) / parts[2]
             if not target.is_file():
                 raise web.HTTPNotFound()
+            if request.query.get('preview') == '1':
+                target = await preview_path(target, self.root / 'runtime/image-previews', 240)
             response = web.FileResponse(target)
             response.headers['Cache-Control'] = 'private, no-store'
             return response
@@ -292,11 +311,95 @@ class Gateway:
             return await self.file(request, user)
         raise web.HTTPNotFound()
 
+    def task_visible_from(self, request, task_id):
+        user = request['user']
+        task = self.store.task(task_id)
+        return (self.store.task_visible(task, user)
+                and (task['kind'] != 'video' or self.video.member_access(user, request)))
+
+    async def admin_video_access(self, request, user):
+        if not user or user['role'] != 'admin' or not request['admin_entry']:
+            return error('无法访问。', 403)
+        if request.method == 'POST':
+            data = await self.body(request)
+            changes = data.get('changes')
+            if set(data) != {'changes'} or not isinstance(changes, list) or not 1 <= len(changes) <= 1000:
+                raise ValueError('invalid changes')
+            batch = {}
+            for entry in changes:
+                if not isinstance(entry, dict) or set(entry) != {'id', 'enabled', 'revision'}:
+                    raise ValueError('invalid change')
+                member, enabled, revision = entry['id'], entry['enabled'], entry['revision']
+                if (not isinstance(member, str) or not re.fullmatch(r'[0-9a-f]{32}', member) or member in batch
+                        or type(enabled) is not bool or type(revision) is not int or revision < 0):
+                    raise ValueError('invalid member permission')
+                batch[member] = (member, enabled, revision)
+            current = self.store.session(request.cookies.get(COOKIE))
+            if not current or current['id'] != user['id'] or current['role'] != 'admin':
+                return error('登录已失效，请重新登录。', 401, 'authentication_required')
+            result = self.store.set_video_access(batch.values(), user['id'], request.remote or 'unknown')
+            if result == 'missing':
+                return error('名单包含已不存在的账号，请刷新后再保存。', 404, 'video_member_missing')
+            if result == 'conflict':
+                return error('有成员的权限已在其他窗口更新。请刷新名单后重新选择。', 409, 'video_access_conflict')
+        return web.json_response({'members': self.store.video_members(), 'available': self.video.available_from(request)})
+
     async def auth(self, request):
         action = request.path[len("/studio-auth/"):]
         user = request["user"]
         if action == "me" and request.method == "GET":
             return web.json_response({"user": public_user(user), "admin_entry": request["admin_entry"]})
+        if action == 'admin/video-access' and request.method in {'GET', 'POST'}:
+            return await self.admin_video_access(request, user)
+        if action in ('admin/video-models', 'admin/provider-balances'):
+            if not user or user['role'] != 'admin' or not request['admin_entry']:
+                return error('无法访问。', 403)
+            if action == 'admin/provider-balances' and request.method == 'GET':
+                return web.json_response(await self.balances.snapshot(user))
+            if action == 'admin/video-models' and request.method == 'GET':
+                return web.json_response(self.video.admin_models())
+            if action == 'admin/video-models' and request.method == 'POST':
+                data = await self.body(request)
+                current = self.store.session(request.cookies.get(COOKIE))
+                if not current or current['id'] != user['id'] or current['role'] != 'admin':
+                    return error('登录已失效，请重新登录。', 401, 'authentication_required')
+                return web.json_response(self.video.save_model(data))
+            raise web.HTTPMethodNotAllowed(request.method, ('GET', 'POST') if action == 'admin/video-models' else ('GET',))
+        if action == 'admin/tasks/purge' and request.method == 'POST':
+            if not user or user['role'] != 'admin' or not request['admin_entry']:
+                return error('仅管理员可永久删除作品。', 403)
+            data = await self.body(request)
+            if set(data) != {'task_id', 'confirm'} or data.get('confirm') != data.get('task_id'):
+                return error('请确认要永久删除的任务。')
+            current = self.store.session(request.cookies.get(COOKIE))
+            if not current or current['id'] != user['id'] or current['role'] != 'admin':
+                return error('登录已失效，请重新登录。', 401, 'authentication_required')
+            try:
+                return web.json_response(purge_task(self, data['task_id'], {'id': user['id'], 'ip': request.remote or 'unknown'}))
+            except PurgeError as exc:
+                return error(str(exc), exc.status, 'task_purge_failed')
+        if action == "admin/users" and request.method == "POST":
+            if not user or user["role"] != "admin" or not request["admin_entry"]:
+                return error("无法访问。", 403)
+            data = await self.body(request)
+            if set(data) != {"email", "name"} or not isinstance(data["email"], str):
+                raise ValueError("invalid account parameters")
+            email = data["email"].strip().lower()
+            if len(email) > 254 or not email.isprintable() or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                return error("请输入有效邮箱。")
+            name = account_name(data["name"])
+            if not name:
+                return error("请输入有效姓名，最多 64 个字符。")
+            current = self.store.session(request.cookies.get(COOKIE))
+            if not current or current["id"] != user["id"] or current["role"] != "admin":
+                return error("登录已失效，请重新登录。", 401, "authentication_required")
+            try:
+                invite = self.store.invite_user(email, name, user["id"], request.remote or "unknown")
+            except sqlite3.IntegrityError:
+                if self.store.user(email):
+                    return error("此邮箱已注册。", 409, "email_already_registered")
+                raise
+            return web.json_response({**invite, "email": email, "initial_password": RESET_INITIAL_PASSWORD}, status=201)
         if action == "admin/password-reset" and request.method == "POST":
             if not user or user["role"] != "admin" or not request["admin_entry"]:
                 return error("无法访问。", 403)
@@ -337,7 +440,8 @@ class Gateway:
             if not user or user["role"] != "admin" or not request["admin_entry"]:
                 return error("无法访问。", 403)
             prior = self.store.all("""SELECT id,model,strftime('%Y-%m-%dT%H:%M:%SZ',started_at,'unixepoch') at
-                FROM tasks WHERE json_extract(record_json,'$.reference_billing') = 1""")
+                FROM tasks WHERE json_extract(record_json,'$.reference_billing') = 1
+                  AND COALESCE(json_extract(record_json,'$.billing_provider'),'openai') = 'openai'""")
             report = await asyncio.to_thread(official_usage, self.root, prior)
             return web.json_response(report, headers={"Cache-Control": "private, no-store"})
         if action == "admin/overview" and request.method == "GET":
@@ -368,13 +472,17 @@ class Gateway:
             if not user:
                 return error('请先登录。', 401)
             task_id = str(data.get('task_id', ''))
-            if not self.store.task_visible(self.store.task(task_id), user):
+            if not self.task_visible_from(request, task_id):
                 return error('记录不可见。', 404)
             return web.json_response({'references': task_references(self.root, task_id)})
         if action == "tasks/hide":
             if not user:
                 return error("请先登录。", 401)
-            reason = self.store.hide(str(data.get("task_id", "")), user)
+            task_id = str(data.get('task_id', ''))
+            task = self.store.task(task_id)
+            if task and task['kind'] == 'video' and not self.video.member_access(user, request):
+                return error('记录不可见。', 404)
+            reason = self.store.hide(task_id, user)
             if reason == "not_found":
                 return error("记录不可见。", 404)
             if reason == "active":
@@ -652,7 +760,7 @@ class Gateway:
         elif request.method != 'GET':
             raise web.HTTPMethodNotAllowed(request.method,['GET','POST'])
         return web.json_response({'models': [{'supported': m, 'policy': self.models.model(m['id'])} for m in self.models.catalog.values()],
-            'users': [{**row, 'quota': self.models.snapshot(row['id'])} for row in self.store.all("SELECT id,email,name FROM users WHERE role!='admin' ORDER BY name,email")]})
+            'users': [{**row, 'quota': self.models.snapshot(row['id'])} for row in self.store.all("SELECT id,email,name FROM users WHERE role='user' ORDER BY name,email")]})
 
     async def managed_dispatch(self, user, tid, parent, data, *, retouch_rebuild=False):
         self.models.validate(user,data,retouch_rebuild=retouch_rebuild)
@@ -800,12 +908,20 @@ class Gateway:
         if child:
             if child['owner_id'] != owner['id']:
                 raise ValueError('reconstruction owner mismatch')
-            ai_retouch.save_rebuild_record(self.store, child['task_id'], record)
+            if not self.store.task(child['task_id'])['purged_at']:
+                ai_retouch.save_rebuild_record(self.store, child['task_id'], record)
             self.models.settle(record)
             return
         old = self.store.task(tid)
         if old and old["owner_id"] != owner["id"]:
             raise ValueError("global task collision")
+        if old and old['purged_at']:
+            self.models.settle(record)
+            if old['status'] not in TERMINAL and record.get('status') in TERMINAL:
+                credits = record.get('credits_cost')
+                self.store.update_task(tid, status=record['status'], ended_at=time.time(),
+                                       credits=credits if type(credits) in (float, int) else None)
+            return
         if old and old["status"] in TERMINAL and record.get("status") not in TERMINAL:
             # A concurrent list read can finish after the terminal status was recorded.
             return
@@ -879,8 +995,8 @@ class Gateway:
 
     def import_cloud_ledger(self):
         """Reserve historical IDs before accepting any new paid request."""
-        base = self.root / "server/SwarmUI/Data/StudioCloudTasks"
-        for owner in self.store.all("SELECT * FROM users"):
+        base = self.swarm_root / 'Data/StudioCloudTasks'
+        for owner in self.store.all("SELECT * FROM users WHERE role!='retired'"):
             folder = base / hashlib.sha256(owner["swarm_id"].encode()).hexdigest().upper()[:24]
             if not folder.is_dir():
                 continue
@@ -917,8 +1033,10 @@ class Gateway:
                 task_id = "legacy_" + hashlib.sha256(url.encode()).hexdigest()[:32]
                 self.store.claim(task_id, owner["id"], "local", None, 1)
                 self.store.update_task(task_id, status="completed", completed=1, credits=0, started_at=disk.stat().st_mtime if disk.is_file() else time.time())
-        self.store.artifact(url, task_id, owner["id"], disk, metadata)
         bound = self.store.task(task_id)
+        if bound['purged_at']:
+            return url, task_id
+        self.store.artifact(url, task_id, owner["id"], disk, metadata)
         if bound["status"] == "outcome_unknown":
             count = self.store.one("SELECT COUNT(*) total FROM artifacts WHERE task_id=?", (task_id,))["total"]
             self.store.update_task(task_id, completed=count, status="completed" if count >= (bound["requested"] or 1) else "outcome_unknown")
@@ -928,7 +1046,8 @@ class Gateway:
         rows = self.store.all("""SELECT a.*,u.email owner_email,u.name owner_name,v.hidden_at,t.started_at,t.ended_at,t.seconds
             FROM artifacts a JOIN users u ON u.id=a.owner_id JOIN tasks t ON t.id=a.task_id
             LEFT JOIN task_visibility v ON v.task_id=t.id AND v.viewer_id=t.owner_id
-            WHERE t.kind='local' AND (? OR (a.owner_id=? AND v.hidden_at IS NULL)) ORDER BY a.created_at DESC""",
+            WHERE t.kind='local' AND t.purged_at IS NULL AND u.role!='retired'
+            AND (? OR (a.owner_id=? AND v.hidden_at IS NULL)) ORDER BY a.created_at DESC""",
             (user["role"] == "admin", user["id"]))
         files = [{"src": row["url"].lstrip("/"), "metadata": row["metadata"], "studio_task_id": row["task_id"], "studio_owner_id": row["owner_id"], "studio_owner_email": row["owner_email"], "studio_owner_name": row["owner_name"], "studio_hidden_at": row["hidden_at"],
                   # Legacy imports only know the image file's modification time, not submission time.
@@ -941,7 +1060,8 @@ class Gateway:
     def cloud_history(self, user):
         tasks = self.store.all("""SELECT t.*,u.email owner_email,u.name owner_name,v.hidden_at FROM tasks t
             JOIN users u ON u.id=t.owner_id LEFT JOIN task_visibility v ON v.task_id=t.id AND v.viewer_id=t.owner_id
-            WHERE t.kind='cloud' AND (? OR (t.owner_id=? AND v.hidden_at IS NULL)) ORDER BY t.started_at DESC""",
+            WHERE t.kind='cloud' AND t.purged_at IS NULL AND u.role!='retired'
+            AND (? OR (t.owner_id=? AND v.hidden_at IS NULL)) ORDER BY t.started_at DESC""",
             (user["role"] == "admin", user["id"]))
         result = []
         for task in tasks:
@@ -952,7 +1072,7 @@ class Gateway:
         return result
 
     async def synchronize(self, user, include_local=False):
-        owners = self.store.all("SELECT * FROM users") if user["role"] == "admin" else [user]
+        owners = self.store.all("SELECT * FROM users WHERE role!='retired'") if user["role"] == "admin" else [user]
         for owner in owners:
             # Importing reads only this owner's backend namespace, never client-controlled paths.
             try:
@@ -1182,6 +1302,13 @@ def main():
     parser.add_argument("--trusted-proxy", type=ipaddress.IPv4Address, default=None,
                         help="Exact non-loopback IPv4 address of the public HTTPS proxy")
     parser.add_argument("--bootstrap-admin", action="store_true", help="Read initial password from stdin; never overwrite an existing admin")
+    video_entry = parser.add_mutually_exclusive_group()
+    video_entry.add_argument('--video-local', action='store_true', help='Enable the video workbench on the loopback gateway')
+    video_entry.add_argument('--video-enabled', action='store_true', help='Enable the video workbench for approved accounts')
+    parser.add_argument('--video-simulation', action='store_true', help='Use zero-cost video simulation in a dedicated local test instance')
+    parser.add_argument("--video-env", default=str(Path(__file__).resolve().parents[1] / '.env'),
+                        help="Server-side environment file for video credentials")
+    parser.add_argument('--swarm-root', type=Path, help='SwarmUI directory for an isolated loopback Studio preview')
     args = parser.parse_args()
     database = args.database or str(Path(args.root) / "runtime/studio-accounts.sqlite3")
     if args.bootstrap_admin:
@@ -1198,7 +1325,15 @@ def main():
         return
     if args.trusted_proxy and (args.trusted_proxy.is_loopback or args.trusted_proxy.is_unspecified):
         parser.error("--trusted-proxy must be a specific non-loopback peer")
-    gateway = Gateway(args.root, database, args.upstream, trusted_proxy=args.trusted_proxy)
+    if args.video_local and args.host != "127.0.0.1":
+        parser.error("--video-local requires --host 127.0.0.1")
+    if args.video_simulation and not args.video_local:
+        parser.error('--video-simulation requires --video-local')
+    if args.swarm_root and (not args.video_local or not args.swarm_root.is_dir()):
+        parser.error('--swarm-root requires a valid SwarmUI directory and --video-local')
+    gateway = Gateway(args.root, database, args.upstream, trusted_proxy=args.trusted_proxy,
+                      video_local=args.video_local, video_env=args.video_env, swarm_root=args.swarm_root,
+                      video_simulation=args.video_simulation, video_enabled=args.video_enabled)
     if not gateway.store.user("admin"):
         raise SystemExit("Administrator is not initialized. Run --bootstrap-admin with password on stdin first.")
     web.run_app(gateway.app, host=args.host, port=args.port, access_log=None, print=None)

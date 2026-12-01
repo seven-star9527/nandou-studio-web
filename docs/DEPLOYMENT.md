@@ -12,7 +12,7 @@
 | SwarmUI | `127.0.0.1:7802` | 私有图像调度与云服务适配 |
 | ComfyUI | `127.0.0.1:8188` | 本地 GPU 推理 |
 
-防火墙仅向预期的局域网网段开放 7801，不开放 7802/8188。当前邮箱直接重置不验证所有权，适用于受信任的内部过渡环境，不应直接暴露到公网。
+防火墙仅向预期的局域网网段开放 7801，不开放 7802/8188。管理员新增账号或重置密码时，应私下交付初始密码和 30 分钟有效的一次性重置码。用户设置个人密码后才能登录。
 
 ## 2. 准备源码
 
@@ -102,6 +102,8 @@ Windows 高清工具使用 [Real-ESRGAN 官方 Windows 包](https://github.com/x
 
 在项目根目录自行创建 `.env`，填写 `APIMART_API_KEY` 与 `DEEPSEEK_API_KEY`。GPT 图片生成与参考图编辑支持在同一文件设置 `OPENAI_API_KEYS`，多个 Key 以英文逗号分隔，单个 Key 也可使用 `OPENAI_API_KEY`。保存后新任务生效。任务轮流选择起始 Key，只有明确的余额或支出额度耗尽才换下一个，全部耗尽才调用 APIMart。额度已耗尽的 Key 暂停 5 分钟，之后可重新参与轮询。未配置官方 Key 时沿用 APIMart，参考图编辑输出 SVG 也保留 APIMart。官方成功任务按相同参数显示参考积分，实际 Studio 积分记为零，OpenAI API 费用由对应账户结算。以上配置仅由服务端读取，不要写入浏览器配置或使用 `VITE_` 前缀。
 
+Google AI Studio 官方 Nano Banana 2.1 使用同一份服务端 `.env` 的 `GEMINI_API_KEY`。设置后，新建的 Nano Banana 2.1 生图与参考图编辑优先使用 Google 官方项目计费，可用 1K、2K、4K 和最多 14 张参考图。未配置时沿用 APIMart。官方渠道已提交的请求按原任务处理，额度限制、超时或交付不确定时不会改走 APIMart。Google 项目额度和支出上限在 [Google AI Studio 计费设置](https://aistudio.google.com/docs/billing) 中管理。
+
 初始化管理员：
 
 ```powershell
@@ -135,7 +137,7 @@ $studioRoot = (Get-Location).Path
 
 本机访问 `http://localhost:7801/studio/`；普通用户通过局域网 IP 访问7801。管理员身份需要数据库角色、真实回环来源与本机 Host 同时满足，不能通过伪造请求头获取。
 
-公网入口使用 `https://nandouai.cn/studio/`。在 Coolify 入口服务器为 Studio 新增独立动态配置，原样转发 `/studio`、`/studio/`、`/studio-auth/`、`/studio-agent/`、`/studio-references/`、`/studio-results/`、`/API/`、`/View/`、`/Output/` 到 7801。不要代理 `/health` 或直接发布 SwarmUI / ComfyUI。网关启动时使用 `--trusted-proxy <实际来源IPv4>`；只有 TCP 对端与该地址一致，且原始 Host、转发 Host 和 HTTPS 协议匹配时，才接受代理信息。Traefik 应向网关追加其实际对端到 `X-Forwarded-For`。公网登录仅限已有普通账号，注册和邮箱直接重置在网关拒绝，管理员仍仅可本机登录。公网路由撤销时只撤销 Studio 独立配置，并复查官网和局域网入口。
+公网入口使用 `https://nandouai.cn/studio/`。在 Coolify 入口服务器为 Studio 新增独立动态配置，原样转发 `/studio`、`/studio/`、`/studio-auth/`、`/studio-agent/`、`/studio-references/`、`/studio-results/`、`/API/`、`/View/`、`/Output/` 到 7801。不要代理 `/health` 或直接发布 SwarmUI / ComfyUI。网关启动时使用 `--trusted-proxy <实际来源IPv4>`；只有 TCP 对端与该地址一致，且原始 Host、转发 Host 和 HTTPS 协议匹配时，才接受代理信息。Traefik 应向网关追加其实际对端到 `X-Forwarded-For`。已有普通账号与管理员均可通过正式 HTTPS 入口登录。管理接口仍校验管理员会话；公网注册和邮箱直接重置在网关拒绝。公网路由撤销时只撤销 Studio 独立配置，并复查官网和局域网入口。
 
 ## 7. 验收与备份
 

@@ -1,8 +1,9 @@
 import PromptEditor, { type PromptEditorHandle } from './PromptEditor';
 import { instructionsOnly } from '../reference-mentions';
+import { historyImageDragCount, takeHistoryImageDrag } from '../history-image-drag';
 import GlassTabs from './GlassTabs';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { useCallback, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useDismissibleLayer } from '../useDismissibleLayer';
 import { availableModes } from '../generation-contract';
 import { referenceLimit } from '../cloud-contract';
@@ -25,7 +26,7 @@ const modelDescriptions: Record<string, string> = {
 };
 
 export default function Composer({ openBoard, editorRef, settings, config, params, models, prompt, references, editing, setPrompt, update,
-  setGeometry, addReferences, reorderReferences, removeReference, selectModel, selectLocal, selectCloud, cloudModel, localPolicy, cloudModels, cloudConfigured, cloudCapabilityError, creditQuote, presetControls, polisher, generate, busy, ready }: {
+  setGeometry, addReferences, reorderReferences, removeReference, selectModel, selectLocal, selectCloud, cloudModel, localPolicy, cloudModels, cloudConfigured, cloudCapabilityError, creditQuote, presetControls, polisher, generate, busy, importingHistoryImages, ready }: {
   settings: GenerationSettings; config: DeploymentConfig; params: ParamSchema[]; models: Model[];
   openBoard: (image: WorkImage) => void;
   editorRef: Ref<PromptEditorHandle>; prompt: string; references: ReferenceImage[]; editing: boolean;
@@ -33,7 +34,7 @@ export default function Composer({ openBoard, editorRef, settings, config, param
   update: (changes: Partial<GenerationSettings>) => void;
   setGeometry: (ratio: RatioId, resolution: ResolutionId) => void;
   addReferences: (files: FileList | File[]) => Promise<void>; removeReference: (id: string) => void; reorderReferences: (images: ReferenceImage[]) => void;
-  selectModel: (model: string) => void; generate: () => void; busy: boolean; ready: boolean;
+  selectModel: (model: string) => void; generate: () => void; busy: boolean; importingHistoryImages: boolean; ready: boolean;
   selectLocal: () => void; selectCloud: (id: string) => void; cloudModel?: CloudModelCapability; cloudModels: CloudModelCapability[]; cloudConfigured: boolean; cloudCapabilityError: string;
   localPolicy?: LocalModelPolicy;
   creditQuote: { quote: CloudQuote | null; loading: boolean; error: string };
@@ -44,6 +45,7 @@ export default function Composer({ openBoard, editorRef, settings, config, param
   const reduced = useReducedMotion();
   const panelMotion = {initial: {opacity: 0, y: 12, scale: .94}, animate: {opacity: 1, y: 0, scale: 1}, exit: {opacity: 0, y: 8, scale: .97}, transition: {duration: reduced ? 0 : .32, ease: [.22,1,.36,1] as [number,number,number,number]}};
   const [dragging, setDragging] = useState(false);
+  const [historyDragCount, setHistoryDragCount] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLDivElement>(null);
   const quoteDescriptionId = useId();
@@ -59,17 +61,35 @@ export default function Composer({ openBoard, editorRef, settings, config, param
   const cfg = params.find(param => param.id === 'cfgscale');
 
   useDismissibleLayer(Boolean(panel), composer, closePanel);
+  useEffect(() => {
+    const reset = () => { setDragging(false); setHistoryDragCount(0); };
+    document.addEventListener('dragend', reset);
+    return () => document.removeEventListener('dragend', reset);
+  }, []);
 
   const chooseFiles = addReferences;
   const supported = !cloudModel || cloudModel.operations.includes(editing ? 'edit' : 'generate');
-  const canSubmit = ready && !busy && Boolean(instructionsOnly(prompt)) && supported;
+  const canSubmit = ready && !busy && !importingHistoryImages && Boolean(instructionsOnly(prompt)) && supported;
   const submit = () => { if (canSubmit) {setPanel(null); generate();} };
 
   return <>
     <div className={`composer ${dragging ? 'is-dragging' : ''}`} ref={composer}
-      onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragging(true); } }}
-      onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false); }}
-      onDrop={event => { event.preventDefault(); setDragging(false); if (event.dataTransfer.files.length) void chooseFiles(event.dataTransfer.files); }}>
+      onDragOver={event => {
+        const count = historyImageDragCount(event.dataTransfer);
+        if (count || event.dataTransfer.types.includes('Files')) {
+          event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragging(true); setHistoryDragCount(count);
+        }
+      }}
+      onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) { setDragging(false); setHistoryDragCount(0); } }}
+      onDrop={event => {
+        event.preventDefault(); setDragging(false); setHistoryDragCount(0);
+        const history = takeHistoryImageDrag(event.dataTransfer);
+        if (history) { void history.add(); return; }
+        if (event.dataTransfer.files.length) void chooseFiles(event.dataTransfer.files);
+      }}>
+      {(historyDragCount > 0 || importingHistoryImages) && <div className="history-composer-drop" role="status">
+        {importingHistoryImages ? '正在读取参考图…' : `松开添加 ${historyDragCount} 张参考图`}
+      </div>}
       <div className="prompt-row">
         <ReferenceDock openBoard={openBoard} references={references} add={() => fileInput.current?.click()} paste={chooseFiles} reorder={reorderReferences} remove={removeReference} maxReferences={maxReferences} />
         <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={event => { if (event.target.files) void chooseFiles(event.target.files); event.target.value = ''; }} />

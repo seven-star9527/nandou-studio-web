@@ -72,7 +72,7 @@ export default function AccountMenu({ user, logout }: { user: StudioUser; logout
   const boundary = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useId();
-  const label = user.hosted ? user.name : user.email;
+  const label = user.name?.trim() || (user.is_admin ? 'admin' : '用户');
   useDismissibleLayer(open, boundary, () => setOpen(false));
 
   return <div className="account-menu" ref={boundary} onKeyDown={event => { if (event.key === 'Escape' && open) trigger.current?.focus(); }}>

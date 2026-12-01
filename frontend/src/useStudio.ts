@@ -278,20 +278,22 @@ export function useStudio(account: string) {
     return pendingReads.current;
   }, [config.maxReferences, references, cloudModel, setReferences]);
 
-  const appendReference = (reference: ReferenceImage) => {
+  const appendReferences = (batch: ReferenceImage[]) => {
     const latest = current.current;
     let isFirstReference = false;
     const saved = setReferences(previous => {
-      if (previous.length >= latest.maxReferences) throw new Error(`当前最多使用 ${latest.maxReferences} 张参考图，请先移除一张。`);
-      checkImageBatch([], [...previous.map(item => item.dataUrl), reference.dataUrl]);
+      if (previous.length + batch.length > latest.maxReferences) throw new Error(`当前最多使用 ${latest.maxReferences} 张参考图，请减少选择或移除已有参考图。`);
+      const next = [...previous, ...batch];
+      checkImageBatch([], next.map(item => item.dataUrl));
       isFirstReference = previous.length === 0;
-      return [...previous, reference];
+      return next;
     });
-    if (!latest.cloudModel && latest.settings.ratio === 'smart' && isFirstReference) {
-      setSettings(previous => ({...previous, ...dimensions('smart', previous.resolution, reference)}));
+    if (!latest.cloudModel && latest.settings.ratio === 'smart' && isFirstReference && batch.length) {
+      setSettings(previous => ({...previous, ...dimensions('smart', previous.resolution, batch[0])}));
     }
     return saved;
   };
+  const appendReference = (reference: ReferenceImage) => appendReferences([reference]);
 
   const removeReference = (id: string) => reorderReferences(references.filter(image => image.id !== id));
   const reorderReferences = (next: ReferenceImage[]) => {
@@ -515,7 +517,8 @@ export function useStudio(account: string) {
     settings, setSettings, references, prompt, setPrompt, applyPolishedPrompt, minReferences, setTemplate, draftReady, draftError, history, job: displayJob, loadingHistory, polishing,
     cloudModel, localPolicy, cloudModels: cloud.capabilities?.models ?? [], cloudConfigured: Boolean(cloud.capabilities?.configured), cloudCapabilityError: cloud.capabilityError, cloudTasks: cloud.tasks,
     cloudAccount: cloud.account, accountLoading: cloud.accountLoading, accountError: cloud.accountError, refreshAccount: cloud.loadAccount, creditQuote,
-    connect, refreshHistory, hideTask, setGeometry, addReferences, appendReference, removeReference, reorderReferences, selectModel, selectCloudModel, selectLocal, generate, stop, reuse,
+    connect, refreshHistory, hideTask, setGeometry, addReferences, appendReference, appendReferences, maxReferences: current.current.maxReferences,
+    removeReference, reorderReferences, selectModel, selectCloudModel, selectLocal, generate, stop, reuse,
     modes: availableModes(models, config),
   };
 }

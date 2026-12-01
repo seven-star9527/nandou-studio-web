@@ -3,6 +3,7 @@ import { createId } from '../id';
 import { checkImageBatch } from '../image-upload-limits';
 import { useModalDialog } from '../useModalDialog';
 import { uploadBoardVideo, uploadImage, workRequest, type WorkImage, type QuickTool } from '../workbench-api';
+import { isStudioVideo } from '../video-studio';
 import Icon from './Icon';
 import BoardText, { type RichText } from './BoardText';
 import type { CanvasProject } from './CanvasProjects';
@@ -40,7 +41,8 @@ function place(image:LayerInput, cards:Card[]): Card {
     x:last ? last.x+(last.w??width)+gap : 0,y:last?.y ?? 0};
 }
 
-export default function CompareBoard({project, initial, close, studio, onEditComplete}: {project:CanvasProject; initial:WorkImage[] | null; close:()=>void; studio:StudioSession; onEditComplete:()=>void}) {
+export default function CompareBoard({project, initial, close, studio, videoAccess, onEditComplete}: {project:CanvasProject; initial:WorkImage[] | null; close:()=>void; studio:StudioSession; videoAccess:boolean; onEditComplete:()=>void}) {
+  const lockedVideo = (card: Card) => !videoAccess && card.kind === 'video' && isStudioVideo(card.url);
   const dialog = useRef<HTMLElement>(null), plane = useRef<HTMLDivElement>(null), file = useRef<HTMLInputElement>(null);
   const videoFile = useRef<HTMLInputElement>(null);
   const [editing,setEditing]=useState('');
@@ -406,6 +408,7 @@ export default function CompareBoard({project, initial, close, studio, onEditCom
                   <input disabled={adding} type="file" accept={c.kind==='video'?'video/mp4,video/webm':'image/png,image/jpeg,image/webp'} onChange={e=>{void fillNode(c,e.target.files?.[0]);e.target.value='';}}/></label></div> :
                 c.generationId&&!c.url?<div className="pending-layer">{studio.job?.id===c.generationId ? <GenerationStatus job={studio.job} stop={()=>void studio.stop()}/> :
                   <span className="board-task-state" role="status" aria-busy={!['failed','cancelled','interrupted','unknown'].includes(c.generationStatus??'')}>{['failed','cancelled','interrupted'].includes(c.generationStatus??'')?'任务未出图':c.generationStatus==='unknown'?'等待任务回执':'等待出图…'}</span>}</div> :
+                lockedVideo(c)?<span className="missing-image">当前账号未开通视频创作</span> :
                 c.available===false||broken.has(c.id)?<span className="missing-image">素材不可用</span> :
                 c.kind==='video'?<><video controls playsInline preload="metadata" onLoadedMetadata={e=>{const v=e.currentTarget;if(v.videoHeight)setRatios(old=>({...old,[c.id]:v.videoWidth/v.videoHeight}));}} src={c.url} aria-label={c.name} onError={()=>setBroken(s=>new Set(s).add(c.id))}/><div className="board-video-drag" title="拖动视频"/></> :
                 <img draggable={false} onLoad={e=>{const img=e.currentTarget,ratio=img.naturalWidth/img.naturalHeight;if(ratio)setRatios(old=>old[c.id]===ratio?old:{...old,[c.id]:ratio});}} src={imageUrl(c.url,board.view.zoom<1.7)} alt={c.name} onError={()=>setBroken(s=>new Set(s).add(c.id))}/>}
@@ -451,7 +454,7 @@ export default function CompareBoard({project, initial, close, studio, onEditCom
           </div>
           {active&&<div className="board-inspector" key={active.id}>
             <label>图层名称<input key={active.name} defaultValue={active.name} maxLength={160} onBlur={e=>{const name=e.target.value.trim()||active.name;e.target.value=name;if(name!==active.name)updateLayer(active.id,{name});}} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur();}}/></label>
-            {active.kind!=='text'&&active.url&&active.available!==false&&!broken.has(active.id)&&<div className="board-actions"><button className="quiet-button" onClick={()=>{const b=current.current;change({...b,preferred:b.preferred===selected?null:selected});void save();}}>{board.preferred===selected?'取消首选':'设为首选'}</button><a className="quiet-button" href={active.kind==='video'?active.url:imageUrl(active.url)} download={active.name}>{active.kind==='video'?'下载视频':'下载选中原图'}</a></div>}
+            {active.kind!=='text'&&active.url&&active.available!==false&&!broken.has(active.id)&&!lockedVideo(active)&&<div className="board-actions"><button className="quiet-button" onClick={()=>{const b=current.current;change({...b,preferred:b.preferred===selected?null:selected});void save();}}>{board.preferred===selected?'取消首选':'设为首选'}</button><a className="quiet-button" href={active.kind==='video'?active.url:imageUrl(active.url)} download={active.name}>{active.kind==='video'?'下载视频':'下载选中原图'}</a></div>}
             <button className="quiet-button" onClick={remove}>移出画布</button>
           </div>}
         </aside>}

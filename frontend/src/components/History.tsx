@@ -1,10 +1,12 @@
 import { ownImageUrl, type WorkImage } from '../workbench-api';
 import GlassTabs from './GlassTabs';
 import GlassSelect from './GlassSelect';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Artwork, CloudTask, Job } from '../types';
 import { useModalDialog } from '../useModalDialog';
 import Icon from './Icon';
+import GenerationMeter from './GenerationMeter';
+import HistoryImagePicker from './HistoryImagePicker';
 import { cloudDelivery } from '../cloud-contract';
 import ModalPortal from './ModalPortal';
 import { isCreditAmount, taskCostLabel } from '../credit-contract';
@@ -14,6 +16,7 @@ import { queueEstimateLabel } from '../queue-contract';
 import TaskReferences from './TaskReferences';
 import { ImageDetailPreview } from './QuickPreview';
 import { authRequest } from '../auth';
+import PermanentDeleteDialog, { canPurgeStatus } from './PermanentDeleteDialog';
 
 function historyModelLabel(model: string) {
   if (model.startsWith('qwen_image_2.1_turbo')) return 'Qwen-Image-2.1 · Turbo';
@@ -36,7 +39,7 @@ function ArtworkImage({ artwork, thumbnail = false }: { artwork: Artwork; thumbn
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [artwork.url]);
   return failed ? <span className="image-unavailable"><Icon name="image" size={30} /><span>图像暂时无法预览</span><small>{artwork.locallySaved === false ? '可尝试打开远程原图，或刷新记录重新转存。' : '请刷新记录或检查图像服务。'}</small></span>
-    : <img src={thumbnail && /^\/(?:View\/|Output\/|studio-results\/|studio-agent\/workbench\/media\/)/.test(artwork.url) ? artwork.url + '?preview=1' : artwork.url} alt={artwork.prompt || '生成图像'} loading={thumbnail ? 'lazy' : 'eager'} onError={() => setFailed(true)} />;
+    : <img src={thumbnail && ownImageUrl(artwork.url) ? artwork.url + '?preview=1' : artwork.url} alt={artwork.prompt || '生成图像'} draggable={false} loading={thumbnail ? 'lazy' : 'eager'} onError={() => setFailed(true)} />;
 }
 
 function DownloadLink({ artwork, compact = false }: { artwork: Artwork; compact?: boolean }) {
@@ -65,27 +68,29 @@ export function GenerationStatus({ job: currentJob, preparation, stop }: { job?:
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [busy]);
-  return <div className={`generation-status ${job.phase === 'error' ? 'job-error' : ''}`} role="status" aria-live="polite">
-    {job.preview && busy ? <img className="job-preview" src={job.preview} alt="当前生成预览" /> : <div className={`status-symbol ${busy ? 'status-running' : ''}`}><Icon name={busy ? 'spark' : job.phase === 'complete' ? 'check' : 'stop'} size={21} /></div>}
-    <div className="status-text"><strong>{phaseLabel}{!preparation && <span>{job.completed} / {job.requested} 张</span>}</strong>
+  return <div className={`generation-status ${job.phase === 'error' ? 'job-error' : ''}`}>
+    {job.preview && busy ? <img className="job-preview" src={job.preview} alt="当前生成预览" /> : <div className="status-symbol" aria-hidden="true"><Icon name={busy ? 'spark' : job.phase === 'complete' ? 'check' : 'stop'} size={21} /></div>}
+    <div className="status-text"><strong role="status">{phaseLabel}{!preparation && <span>{job.completed} / {job.requested} 张</span>}</strong>
       <p>{preparation ?? job.error ?? (queueWaiting && job.queue ? `前方 ${job.queue.ahead} 个任务 · 队列第 ${job.queue.position} 位 · 已等待 ${Math.floor(job.queue.waited_seconds)} 秒`
-        : busy ? `已用时 ${Math.max(0, Math.floor((now - job.started) / 1000))} 秒${job.percent != null ? ` · 整任务 ${Math.floor(job.percent * 100)}%` : ''}` : job.phase === 'background' ? '后台任务继续，可刷新创作记录确认结果。' : job.phase === 'complete' ? '图像已保存到创作记录。' : '已返回的图像保留在创作记录中。')}</p>
+        : busy ? `已用时 ${Math.max(0, Math.floor((now - job.started) / 1000))} 秒${job.percent != null ? ` · ${Math.floor(job.percent * 100)}%` : ''}` : job.phase === 'background' ? '后台任务继续，可刷新创作记录确认结果。' : job.phase === 'complete' ? '图像已保存到创作记录。' : '已返回的图像保留在创作记录中。')}</p>
       {queueWaiting && job.queue ? <p className="queue-estimate">{queueEstimateLabel(job.queue)}</p> : null}
       {job.restored && busy ? <p className="queue-estimate">已恢复后台任务，完成后自动同步作品。</p> : null}
       {job.source === 'cloud' && isCreditAmount(job.taskCreditsCost) ? <p className="actual-task-cost">{taskCostLabel(job.taskCreditsCost, job.taskCostSettled, job.referenceBilling, job.estimatedCredits)}</p> : null}
-      {busy && <div className={'job-progress'+(job.percent == null ? ' is-indeterminate' : '')} aria-hidden="true"><span style={job.percent == null ? undefined : {width: String(job.percent * 100)+'%'}} /></div>}
+      {busy && <GenerationMeter key={job.id} label={preparation ? '润色进度' : '图片生成进度'} value={job.percent}/>}
     </div>
     {busy && job.phase !== 'stopping' ? <button className="quiet-button stop-button" onClick={stop}><Icon name="stop" size={15} />{preparation ? '取消' : job.source === 'cloud' ? '停止等待' : queueWaiting ? '取消排队' : '停止'}</button> : null}
   </div>;
 }
 
-export default function History({ compare, onQuick, artworks, cloudTasks, job, loading, error, refresh, stop, reuse, addReference, hideTask, currentUserId, isAdmin = false }: {
+export default function History({ compare, onQuick, onVideo, artworks, cloudTasks, job, loading, error, refresh, stop, reuse, addReference, addHistoryImages, hideTask, currentUserId, isAdmin = false }: {
   compare: (...images:WorkImage[]) => void;
   onQuick: (image:WorkImage) => void;
   artworks: Artwork[]; job: Job | null; loading: boolean; error: string;
   cloudTasks: CloudTask[];
   refresh: () => void; stop: () => void; reuse: (artwork: Artwork, signal: AbortSignal) => Promise<void>;
   addReference: (artwork: Artwork, signal: AbortSignal) => Promise<void>;
+  addHistoryImages: (images: WorkImage[], signal: AbortSignal) => Promise<void>;
+  onVideo?: (artwork: Artwork) => void;
   hideTask: (taskId: string) => Promise<void>; isAdmin?: boolean; currentUserId: string;
 }) {
   const [showRemoved, setShowRemoved] = useState(false);
@@ -94,6 +99,41 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
   const [visibleLimit, setVisibleLimit] = useState(40);
   useEffect(() => setVisibleLimit(40), [filter, filters, showRemoved]);
   const [selected, setSelected] = useState<Artwork | null>(null);
+  const [purging, setPurging] = useState<{id:string; owner:string}>();
+  const [picker, setPicker] = useState<{ artwork: Artwork; anchor: HTMLElement; pointer: boolean }>();
+  const pendingPress = useRef<{ pointer: number; x: number; y: number; timer: number; anchor: HTMLElement } | undefined>(undefined);
+  const handledPress = useRef<string | undefined>(undefined);
+  const canPick = (item: Artwork) => ownImageUrl(item.url) && !item.hiddenAt && (!item.ownerId || item.ownerId === currentUserId);
+  function stopHold() {
+    const press = pendingPress.current;
+    if (!press) return;
+    window.clearTimeout(press.timer);
+    delete press.anchor.dataset.holding;
+    pendingPress.current = undefined;
+  }
+  useEffect(() => {
+    const end = (event: Event) => { if (!(event instanceof PointerEvent) || event.pointerId === pendingPress.current?.pointer) stopHold(); };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') stopHold(); };
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    window.addEventListener('blur', end);
+    document.addEventListener('keydown', escape);
+    return () => {
+      stopHold(); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end);
+      window.removeEventListener('blur', end); document.removeEventListener('keydown', escape);
+    };
+  }, []);
+  function startHold(event: ReactPointerEvent<HTMLButtonElement>, artwork: Artwork) {
+    if (event.button !== 0 || !event.isPrimary || !canPick(artwork)) return;
+    stopHold(); handledPress.current = undefined;
+    const anchor = event.currentTarget;
+    anchor.dataset.holding = 'true';
+    const timer = window.setTimeout(() => {
+      stopHold(); handledPress.current = artwork.id;
+      setPicker({ artwork, anchor, pointer: true });
+    }, 380);
+    pendingPress.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, anchor, timer };
+  }
   const draftRequest = useRef<AbortController | null>(null);
   const [draftAction, setDraftAction] = useState<'retry' | 'reference' | null>(null);
   const [draftError, setDraftError] = useState('');
@@ -177,12 +217,18 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
     if (!taskId || (job?.id === taskId && isActiveJob(job))) return false;
     const artwork = artworks.find(item => item.taskId === taskId);
     const task = cloudTasks.find(item => (item.studio_task_id ?? item.request_id) === taskId);
-    if (task && !isTerminalTask(task)) return false;
-    const owner = artwork?.ownerId ?? task?.studio_owner_id;
-    return (!isAdmin || owner === currentUserId || (!owner && job?.id === taskId)) && !artwork?.hiddenAt && !task?.studio_hidden_at;
+    if (isAdmin) return task ? canPurgeStatus(task.status) : Boolean(artwork);
+    return (!task || isTerminalTask(task)) && !artwork?.hiddenAt && !task?.studio_hidden_at;
   };
   const askRemove = (id: string) => {
     setSelected(null); setRemoveError('');
+    if (isAdmin) {
+      const artwork = artworks.find(item => item.taskId === id);
+      const task = cloudTasks.find(item => (item.studio_task_id ?? item.request_id) === id);
+      setPurging({id, owner: ownerLabel(artwork?.ownerName ?? task?.studio_owner_name,
+        artwork?.ownerEmail ?? task?.studio_owner_email, artwork?.ownerId ?? task?.studio_owner_id) || '当前记录'});
+      return;
+    }
     setRemoving({ id, count: artworks.filter(item => item.taskId === id).length });
   };
   const confirmRemove = async () => {
@@ -198,6 +244,8 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
     if (latest && latest !== selected) setSelected(latest);
   }, [artworks, selected]);
   const canAddToBoard = selected && ownImageUrl(selected.url) && !selected.hiddenAt;
+  const canMakeVideo = (item: Artwork) => onVideo && ownImageUrl(item.url) && !item.hiddenAt &&
+    (!item.ownerId || item.ownerId === currentUserId) && item.mimeType !== 'image/svg+xml' && !/\.svg$/i.test(item.url);
   const canAddReference = canAddToBoard && selected && !/^(?:image\/gif|image\/svg\+xml)$/.test(selected.mimeType ?? '')
     && !/\.(?:gif|svg)(?:[?#]|$)/i.test(selected.url);
   function compareOriginals(images: WorkImage[]) {
@@ -224,11 +272,20 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
     {error ? <p className="history-error" role="alert">创作记录读取失败：{error}</p> : null}
     {visible.length ? <div className="artwork-grid">
       {visible.slice(0, visibleLimit).map(artwork => <article className="artwork" key={artwork.id}>
-        <button className="artwork-open" onClick={() => setSelected(artwork)} aria-label={`查看图像 ${artwork.prompt.slice(0, 30) || '创作记录'}`}>
+        <button className="artwork-open" onPointerDown={event => startHold(event, artwork)} onPointerMove={event => {
+          const press = pendingPress.current;
+          if (press?.pointer === event.pointerId && Math.hypot(press.x - event.clientX, press.y - event.clientY) > 8) stopHold();
+        }} onPointerLeave={stopHold} onClick={event => {
+          if (event.detail > 0 && handledPress.current === artwork.id) { handledPress.current = undefined; return; }
+          setPicker(undefined); setSelected(artwork);
+        }} title={canPick(artwork) ? '点击查看，长按选用原图和生成图' : undefined} aria-label={`查看图像 ${artwork.prompt.slice(0, 30) || '创作记录'}`}>
           <ArtworkImage artwork={artwork} thumbnail />
           <span className="artwork-expand"><Icon name="expand" size={20} /></span>
         </button>
-        <div className="artwork-info"><p>{artwork.prompt || '生成图像'}</p>{artwork.resultWarning && <small className="delivery-warning">{artwork.resultWarning}</small>}<HistoryTime value={artwork.generatedAt} />{isAdmin ? <span className="artwork-owner">{ownerLabel(artwork.ownerName, artwork.ownerEmail, artwork.ownerId) || '历史管理员作品'}{artwork.hiddenAt ? <em>用户已移除</em> : null}</span> : null}<div><span>{(artwork.batchSize ?? 0) > 1 && artwork.batchIndex != null && `第 ${artwork.batchIndex + 1}/${artwork.batchSize} 张 · `}{artwork.width && artwork.height ? `${artwork.width} × ${artwork.height}` : '图像'}</span><span className="artwork-card-actions"><DownloadLink artwork={artwork} compact />{canHide(artwork.taskId) ? <button onClick={() => askRemove(artwork.taskId!)} title="从我的记录中移除整个任务" aria-label="删除任务记录" className="history-delete-button"><Icon name="trash" size={15} /><span>删除</span></button> : null}</span></div>{artwork.source === 'cloud' && (!artwork.taskId || firstImageByTask.get(artwork.taskId) === artwork.id) ? <p className="task-cost">{taskCostLabel(artwork.taskCreditsCost, artwork.taskCostSettled, artwork.referenceBilling, artwork.estimatedCredits)}</p> : null}{artwork.source === 'cloud' && artwork.locallySaved === false ? <p className="delivery-warning">{artwork.downloadError ?? '本地缓存未完成；远程原图可能到期，请及时保存。'}</p> : null}</div>
+        {canMakeVideo(artwork) && <button className="quiet-button history-video-action" onClick={() => onVideo?.(artwork)}><Icon name="video" size={15}/>做成视频</button>}
+        <div className="artwork-info"><p>{artwork.prompt || '生成图像'}</p>{artwork.resultWarning && <small className="delivery-warning">{artwork.resultWarning}</small>}<HistoryTime value={artwork.generatedAt} />{isAdmin ? <span className="artwork-owner">{ownerLabel(artwork.ownerName, artwork.ownerEmail, artwork.ownerId) || '历史管理员作品'}{artwork.hiddenAt ? <em>用户已移除</em> : null}</span> : null}<div><span>{(artwork.batchSize ?? 0) > 1 && artwork.batchIndex != null && `第 ${artwork.batchIndex + 1}/${artwork.batchSize} 张 · `}{artwork.width && artwork.height ? `${artwork.width} × ${artwork.height}` : '图像'}</span><span className="artwork-card-actions">
+          {canPick(artwork) && <button className="icon-button" title="选用原图或生成图" aria-label="选用记录图片" aria-haspopup="dialog" onClick={event => setPicker({ artwork, anchor: event.currentTarget, pointer: event.detail > 0 })}><Icon name="layers" size={15}/></button>}
+          <DownloadLink artwork={artwork} compact />{canHide(artwork.taskId) ? <button onClick={() => askRemove(artwork.taskId!)} title="从我的记录中移除整个任务" aria-label="删除任务记录" className="history-delete-button"><Icon name="trash" size={15} /><span>删除</span></button> : null}</span></div>{artwork.source === 'cloud' && (!artwork.taskId || firstImageByTask.get(artwork.taskId) === artwork.id) ? <p className="task-cost">{taskCostLabel(artwork.taskCreditsCost, artwork.taskCostSettled, artwork.referenceBilling, artwork.estimatedCredits)}</p> : null}{artwork.source === 'cloud' && artwork.locallySaved === false ? <p className="delivery-warning">{artwork.downloadError ?? '本地缓存未完成；远程原图可能到期，请及时保存。'}</p> : null}</div>
       </article>)}
       {visible.length > visibleLimit && <button className="quiet-button" onClick={() => setVisibleLimit(limit => limit + 40)}>查看更多作品</button>}
     </div> : null}
@@ -250,6 +307,13 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
         {isTerminalTask(task) && <small>{taskCostLabel(task.credits_cost ?? undefined, true, task.reference_billing, task.estimated_credits)}</small>}
       </div>)}</div>
     </details>}
+    {picker && <HistoryImagePicker key={picker.artwork.id} anchor={picker.anchor} pointer={picker.pointer}
+      taskId={picker.artwork.source === 'quick' ? undefined : picker.artwork.taskId}
+      originalUrl={picker.artwork.originalUrl && ownImageUrl(picker.artwork.originalUrl) ? picker.artwork.originalUrl : undefined}
+      results={artworks.filter(item => canPick(item) && (item.id === picker.artwork.id || picker.artwork.taskId && item.taskId === picker.artwork.taskId))
+        .map((item, index) => ({ url: item.url, name: `生成图 ${item.batchIndex != null ? item.batchIndex + 1 : index + 1}`, thumbnail: item.url + '?preview=1',
+          available: !/^(?:image\/gif|image\/svg\+xml)$/.test(item.mimeType ?? '') && !/\.(gif|svg)(?:[?#]|$)/i.test(item.url) }))}
+      close={() => setPicker(undefined)} add={addHistoryImages}/>}
     {selected ? <ModalPortal><div className="modal-backdrop artwork-backdrop" onClick={() => setSelected(null)}>
       <section ref={dialog} tabIndex={-1} className="artwork-modal modal" role="dialog" aria-modal="true" aria-label="图像详情" onClick={event => event.stopPropagation()} onKeyDown={event => {
         if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing ||
@@ -274,10 +338,12 @@ export default function History({ compare, onQuick, artworks, cloudTasks, job, l
           {selected.source !== 'quick' && selected.taskId ? <TaskReferences taskId={selected.taskId} compare={canAddToBoard ? compareOriginals : undefined} /> : null}
           {draftError && <p className="history-error" role="alert">{draftError}</p>}
           <div className="detail-actions"><DownloadLink artwork={selected} />{canAddToBoard && <>{selected.originalUrl && <button className="quiet-button" onClick={() => compareOriginals([{url:selected.originalUrl!,name:'参考原图 1'}])}>原图与生成图一起对比</button>}<button className="quiet-button" onClick={() => { setSelected(null); compare({url:selected.url,name:selected.prompt || '创作图片'}); }}>添加到画布</button>{selected.mimeType !== 'image/gif' && !/\.(?:gif|svg)$/i.test(selected.url) && <button className="quiet-button" onClick={() => { setSelected(null); onQuick({url:selected.url,name:selected.prompt || '创作图片',width:selected.width,height:selected.height}); }}>快捷修图</button>}</>}{canAddReference && <button className="quiet-button" disabled={draftAction !== null} onClick={() => void editDraftFromSelected('reference')}>{draftAction === 'reference' ? '正在添加…' : '用作参考图'}</button>}{selected.source !== 'quick' && <button className="quiet-button" disabled={draftAction !== null} onClick={() => void editDraftFromSelected('retry')}>{draftAction === 'retry' ? '正在读取…' : '再试一次'}</button>}{canHide(selected.taskId) ? <button className="quiet-button" onClick={() => askRemove(selected.taskId!)}><Icon name="trash" size={15} />移除任务</button> : null}</div>
+          {canMakeVideo(selected) && <button className="quiet-button" onClick={() => { setSelected(null); onVideo?.(selected); }}><Icon name="video" size={16}/>做成视频</button>}
           {selected.metadata ? <details><summary>生成信息</summary><pre>{selected.metadata}</pre></details> : null}
         </div>
       </section>
     </div></ModalPortal> : null}
+    {purging && <PermanentDeleteDialog taskId={purging.id} description={`${purging.owner} · ${purging.id}`} close={() => setPurging(undefined)} complete={refresh} />}
     {removing ? <ModalPortal><div className="modal-backdrop" onClick={() => { if (!removeBusy) setRemoving(null); }}><section className="history-remove-dialog modal" ref={removeDialog} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="history-remove-title" onClick={event => event.stopPropagation()}>
       <h2 id="history-remove-title">删除我的任务记录？</h2><p>仅从你的常规记录中隐藏，图片文件与管理员审计记录仍保留。{removing.count > 1 ? `此任务的 ${removing.count} 张图片会一并移除。` : ''}</p>
       {removeError ? <p className="history-error" role="alert">{removeError}</p> : null}

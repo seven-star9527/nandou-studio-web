@@ -45,6 +45,8 @@ def day_start(now):
 
 
 def official_possible(data):
+    if data.get('model') == 'gemini-nano-banana-2.1':
+        return len(data.get('reference_images') or []) <= 14
     return data.get('model') in {'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'} and not (
         data.get('output_format') == 'svg' and data.get('reference_images'))
 
@@ -176,7 +178,7 @@ class ModelManagement:
                 ON CONFLICT(owner_id) DO UPDATE SET limits=excluded.limits''', (uid,json.dumps(value)))
 
     def require_user(self, uid):
-        if not isinstance(uid, str) or not self.store.one("SELECT id FROM users WHERE id=? AND role!='admin'", (uid,)):
+        if not isinstance(uid, str) or not self.store.one("SELECT id FROM users WHERE id=? AND role='user'", (uid,)):
             raise ModelPolicyError('普通账号不存在。', 'account_not_found', 404)
 
     def reset(self, uid=None):
@@ -185,7 +187,7 @@ class ModelManagement:
         with self.store.db:
             result = self.store.db.execute('''INSERT INTO studio_user_credit_policy(owner_id,reset_at)
                 SELECT u.id,max(?,coalesce((SELECT max(d.settled_at) FROM studio_credit_dispatch d WHERE d.owner_id=u.id),0))
-                FROM users u WHERE u.role!='admin' AND (? IS NULL OR u.id=?)
+                FROM users u WHERE u.role='user' AND (? IS NULL OR u.id=?)
                 ON CONFLICT(owner_id) DO UPDATE SET reset_at=excluded.reset_at''', (time.time(),uid,uid))
         return result.rowcount
 

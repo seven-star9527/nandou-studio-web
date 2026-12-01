@@ -43,6 +43,7 @@ export interface PromptEditorHandle { focus(): void; selectText(text: string): v
 interface Props {
   editorRef?: Ref<PromptEditorHandle>; label: string; value: string; references: ReferenceImage[];
   placeholder: string; disabled?: boolean; change(value: string): void; submit(text: string): void; enterToSend?: boolean;
+  maxLength?: number; onLimit?(): void; onImageFiles?(files: File[]): void; onReferencePick?(id: string): boolean;
 }
 export default function PromptEditor(props: Props) {
   const mount = useRef<HTMLDivElement>(null);
@@ -63,6 +64,7 @@ export default function PromptEditor(props: Props) {
   function chooseReference(view: EditorView, id: string) {
     const at = mentionQuery(view);
     if (!at || !latest.current.references.some(ref => ref.id === id)) return;
+    if (latest.current.onReferencePick?.(id) === false) return;
     const tr = view.state.tr.replaceWith(at.from, at.to, schema.node('reference', {id}));
     view.dispatch(tr.setSelection(TextSelection.create(tr.doc, at.from + 1)).scrollIntoView());
     setQuery(null);
@@ -149,8 +151,13 @@ export default function PromptEditor(props: Props) {
     const view = new EditorView(mount.current!, {
       state: EditorState.create({doc: fromText(latest.current.value, latest.current.references),
         plugins: [history(), keymap({'Mod-z':undo, 'Mod-y':redo, 'Shift-Mod-z':redo}), keymap(baseKeymap),
-          new Plugin({filterTransaction(tr) {
+          new Plugin({filterTransaction(tr, state) {
             if (!tr.docChanged) return true;
+            const max = latest.current.maxLength;
+            if (max && toText(tr.doc).length > Math.max(max, toText(state.doc).length)) {
+              queueMicrotask(() => { if (!view.isDestroyed) latest.current.onLimit?.(); });
+              return false;
+            }
             let valid = true;
             tr.doc.descendants(node => {
               if (node.type === schema.nodes.reference && !latest.current.references.some(ref => ref.id === node.attrs.id)) valid = false;
@@ -212,13 +219,23 @@ export default function PromptEditor(props: Props) {
           return false;
         },
         paste: (view, event) => {
-          if (Array.from(event.clipboardData?.items ?? []).some(item => item.kind === 'file' && item.type.startsWith('image/'))) return true; // Dock handles the image at document level.
+          const clipboardImages = Array.from(event.clipboardData?.items ?? []).filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+          if (clipboardImages.length) {
+            if (view.editable && latest.current.onImageFiles) {
+              event.preventDefault(); event.stopPropagation();
+              latest.current.onImageFiles(clipboardImages.map(item => item.getAsFile()).filter((file): file is File => Boolean(file)));
+            }
+            return true; // Image creation's dock handles its paste at document level.
+          }
           const text = event.clipboardData?.getData('text/plain');
           event.preventDefault();
           if (text) view.dispatch(view.state.tr.insertText(text.replace(/\r\n?/g,'\n')).scrollIntoView());
           return true;
         },
         dragover: (view, event) => {
+          if (view.editable && latest.current.onImageFiles && event.dataTransfer?.types.includes('Files')) {
+            event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; return true;
+          }
           const fromDock = event.dataTransfer?.types.includes(referenceDragType);
           const fromPrompt = view.dragging?.slice.content.firstChild?.type === schema.nodes.reference;
           const pos = view.editable && (fromDock || fromPrompt) ? targetAt(view, event) : null;
@@ -234,13 +251,19 @@ export default function PromptEditor(props: Props) {
         },
         drop: (view, event) => {
           hideCursor();
-          if (event.dataTransfer?.files.length) return true; // Let the composer import native files.
+          if (event.dataTransfer?.files.length) {
+            if (view.editable && latest.current.onImageFiles) {
+              event.preventDefault(); event.stopPropagation(); latest.current.onImageFiles(Array.from(event.dataTransfer.files));
+            }
+            return true;
+          }
           const id = event.dataTransfer?.getData(referenceDragType);
           if (!id) return false; // ProseMirror moves an existing inline node, including its selection.
           event.preventDefault(); event.stopPropagation();
           if (latest.current.disabled || !latest.current.references.some(ref => ref.id === id)) return true;
           const pos = targetAt(view, event);
           if (pos == null) return true;
+          if (latest.current.onReferencePick?.(id) === false) return true;
           view.dispatch(view.state.tr.insert(pos, schema.node('reference', {id})));
           view.focus();
           return true;

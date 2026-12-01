@@ -1,6 +1,6 @@
 import { type PromptEditorHandle } from './components/PromptEditor';
 import { bindMentions, resolveMentions } from './reference-mentions';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { animate as springAnimate, type AnimationPlaybackControls } from 'motion';
 import GlassTabs from './components/GlassTabs';
 import GlassDefs from './components/GlassDefs';
@@ -12,7 +12,9 @@ import { IMAGE_UPLOAD_HINT } from './image-upload-limits';
 import CompareBoard from './components/CompareBoard';
 import QuickEdit from './components/QuickEdit';
 import type { Artwork } from './types';
-import { workRequest, toolNames, type QuickTool, type WorkImage } from './workbench-api';
+import { ownImageUrl, workRequest, toolNames, type QuickTool, type WorkImage } from './workbench-api';
+import { createId } from './id';
+import { VIDEO_ACCESS_REQUIRED_EVENT, type VideoAccessStatus, type VideoConfig } from './video-studio';
 import Composer from './components/Composer';
 import History, { GenerationStatus, isBusy } from './components/History';
 import Icon from './components/Icon';
@@ -27,11 +29,12 @@ import { RATIOS } from './resolution-policy';
 import type { ChooseTemplate } from './components/TemplateActions';
 import AuthGate, { type AuthWorkspace } from './components/AuthGate';
 import AccountMenu from './components/AccountMenu';
-import AdminUsage from './components/AdminUsage';
-import ModelManagement from './components/ModelManagement';
+import AdminCenter from './components/AdminCenter';
 import './auth.css';
 import './components/agent-workspace.css';
 
+const VideoWorkspace = lazy(() => import('./components/VideoWorkspace'));
+type Workspace = 'studio' | 'video' | 'agent';
 
 export default function App() {
   return <><GlassDefs/><AuthGate>{workspace => <DocumentReader><Studio key={workspace.user.id} {...workspace} /></DocumentReader>}</AuthGate></>;
@@ -39,18 +42,73 @@ export default function App() {
 
 function Studio({ user, adminEntry, logout }: AuthWorkspace) {
   const studio = useStudio(user.id);
-  const [workspace, selectWorkspace] = useState<'studio' | 'agent'>(() => { try { return sessionStorage.getItem(`nandou-mode:${user.id}`) === 'agent' ? 'agent' : 'studio'; } catch { return 'studio'; } });
+  const canManage = user.is_admin && adminEntry;
+  const [adminOpen, setAdminOpen] = useState(false);
+  const managing = canManage && adminOpen;
+  const adminButton = useRef<HTMLButtonElement>(null);
+  const [workspace, selectWorkspace] = useState<Workspace>(() => {
+    try {
+      const mode = sessionStorage.getItem('nandou-mode:' + user.id);
+      return mode === 'agent' || mode === 'video' ? mode : 'studio';
+    } catch { return 'studio'; }
+  });
+  const [videoConfig, setVideoConfig] = useState<VideoConfig | null>();
+  const [videoNotice, setVideoNotice] = useState(false);
+  const [videoImport, setVideoImport] = useState<{ key: string; asset: WorkImage } | null>(null);
+  const refreshVideoAccess = useRef<() => void>(() => {});
+  useEffect(() => {
+    let pending: AbortController | undefined;
+    let available = true;
+    let previous = '';
+    const refresh = () => {
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      void workRequest<VideoAccessStatus>('video/config', undefined, controller.signal).then(config => {
+        if (controller.signal.aborted) return;
+        available = config.available;
+        const signature = JSON.stringify(config);
+        if (signature === previous) return;
+        previous = signature;
+        setVideoConfig(config.enabled ? config : null);
+      }).catch(() => {
+        if (!controller.signal.aborted) setVideoConfig(current => current ?? null);
+      }).finally(() => { if (pending === controller) pending = undefined; });
+    };
+    const visible = () => { if (!document.hidden && !pending) refresh(); };
+    const denied = () => { previous = ''; setVideoConfig(null); refresh(); };
+    refreshVideoAccess.current = refresh;
+    refresh();
+    const interval = window.setInterval(() => { if (available) visible(); }, 20_000);
+    document.addEventListener('visibilitychange', visible);
+    window.addEventListener('focus', visible);
+    window.addEventListener(VIDEO_ACCESS_REQUIRED_EVENT, denied);
+    return () => {
+      pending?.abort(); window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener('focus', visible);
+      window.removeEventListener(VIDEO_ACCESS_REQUIRED_EVENT, denied);
+    };
+  }, []);
+  useEffect(() => {
+    if (videoConfig) setVideoNotice(false);
+    if (videoConfig !== null || workspace !== 'video') return;
+    selectWorkspace('studio');
+    setVideoImport(null);
+    setVideoNotice(true);
+    try { sessionStorage.setItem(`nandou-mode:${user.id}`, 'studio'); } catch { /* Optional tab preference. */ }
+  }, [user.id, videoConfig, workspace]);
   const motion = useRef<Array<Animation | AnimationPlaybackControls>>([]);
   const switchSequence = useRef(0);
   useEffect(() => () => { ++switchSequence.current; motion.current.forEach(animation => animation.cancel()); }, []);
-  const setWorkspace = (value: 'studio' | 'agent', animate: boolean) => {
+  const setWorkspace = (value: Workspace, animate: boolean) => {
     if (value === workspace) return;
     const sequence = ++switchSequence.current;
     const previous = document.querySelector('.agent-composer, .composer')?.getBoundingClientRect();
     motion.current.forEach(animation => animation.cancel());
     flushSync(() => selectWorkspace(value));
     try { sessionStorage.setItem(`nandou-mode:${user.id}`, value); } catch { /* Optional tab preference. */ }
-    if (!animate || !previous || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (value === 'video' || !animate || !previous || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const selector = value === 'agent' ? '.agent-composer' : '.composer';
     const move = () => {
       if (sequence !== switchSequence.current) return true;
@@ -76,6 +134,19 @@ function Studio({ user, adminEntry, logout }: AuthWorkspace) {
   const [surface,setSurface] = useState<'image'|'canvas'>('image');
   const [project,setProject] = useState<CanvasProject|null>(null);
   const [edits, setEdits] = useState<Artwork[]>([]);
+  const artworks = useMemo(() => [...edits, ...studio.history].sort((a,b) => (Date.parse(b.generatedAt ?? '')||0)-(Date.parse(a.generatedAt ?? '')||0)), [edits, studio.history]);
+  const videoArtworks = useMemo(() => !videoConfig ? [] : artworks
+    .filter(item => ownImageUrl(item.url) && !item.hiddenAt && (!item.ownerId || item.ownerId === user.id)
+      && item.mimeType !== 'image/svg+xml' && !/\.svg$/i.test(item.url))
+    .map(item => ({ url: item.url, name: item.prompt.trim().slice(0, 80) || 'Studio 作品', width: item.width, height: item.height })),
+  [artworks, user.id, videoConfig]);
+  const openVideo = (artwork: Artwork) => {
+    setVideoImport({ key: createId(), asset: {
+      url: artwork.url, name: artwork.prompt.trim().slice(0, 80) || 'Studio 作品', width: artwork.width, height: artwork.height,
+    } });
+    setWorkspace('video', false);
+    window.scrollTo(0, 0);
+  };
   const [editHistoryError, setEditHistoryError] = useState('');
   const refreshEdits = async () => {
     try { setEdits(await workRequest<Artwork[]>('history')); setEditHistoryError(''); }
@@ -85,7 +156,10 @@ function Studio({ user, adminEntry, logout }: AuthWorkspace) {
   const [board, setBoard] = useState<WorkImage[] | null>(null);
   const openBoard = (...images: WorkImage[]) => { setQuick(null); void refreshEdits(); setBoard(images);selectWorkspace('studio');setSurface('canvas');setProject(null);window.scrollTo(0,0); };
   const [quick, setQuick] = useState<{tool:QuickTool; source?:WorkImage} | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(() => window.innerWidth >= 1150);
+  const [{ open:historyOpen, instant:historyInstant }, setHistoryPanel] = useState(() => ({ open:window.innerWidth >= 1150, instant:false }));
+  const historyToggle = useRef<HTMLButtonElement>(null);
+  const [importingHistoryImages, setImportingHistoryImages] = useState(false);
+  const historyImport = useRef(false);
   const [previousPrompt,setPreviousPrompt] = useState<{before:string;minimum:number;applied:string; added?:string; geometry?:Pick<typeof studio.settings,'ratio'|'width'|'height'|'resolution'>; appliedRatio?:string}|null>(null);
   const [templateNotice,setTemplateNotice] = useState('');
   const promptEditor = useRef<PromptEditorHandle>(null);
@@ -127,24 +201,67 @@ function Studio({ user, adminEntry, logout }: AuthWorkspace) {
     if (!signal.aborted) setSurface('image');
   };
   const busy = isBusy(studio.job) || studio.polishing;
+  const addHistoryImages = async (images: WorkImage[], signal: AbortSignal) => {
+    if (historyImport.current || busy) throw new Error('请等当前操作完成后再添加。');
+    if (studio.references.length + images.length > studio.maxReferences)
+      throw new Error(`当前模型最多 ${studio.maxReferences} 张参考图，请减少选择或移除已有参考图。`);
+    historyImport.current = true; setImportingHistoryImages(true);
+    try {
+      const batch = [];
+      for (const image of images) {
+        batch.push(await loadStudioImage(image.url, image.name, signal));
+        if (signal.aborted) return;
+      }
+      await studio.appendReferences(batch);
+      if (signal.aborted) return;
+      setSurface('image');
+      requestAnimationFrame(() => promptEditor.current?.focus());
+    } finally {
+      historyImport.current = false; setImportingHistoryImages(false);
+    }
+  };
   const connectedLabel = studio.connecting ? '连接中' : studio.connected ? '已连接' : '未连接';
-  return <div className="app-shell">
+  return <><div className="app-shell" inert={managing}>
     <header className="app-header"><a className="brand" href="/studio/" aria-label="Nandou Studio 首页"><img className="brand-logo" src={`${import.meta.env.BASE_URL}brand/nandou-mark-on-dark.svg`} width="34" height="34" alt="" /><span>Nandou Studio</span></a>
-      <GlassTabs className="workspace-mode-switch" role="navigation" aria-label="创作模式"><button className={workspace === 'studio' ? 'active' : ''} onClick={event => void setWorkspace('studio', event.detail > 0)}>图片创作</button><button className={workspace === 'agent' ? 'active' : ''} onClick={event => void setWorkspace('agent', event.detail > 0)}>Agent 创作</button></GlassTabs>
-      <div className="header-actions"><nav className="studio-doc-links" aria-label="帮助与更新"><a href={workspace==='agent'?'/studio/agent-guide.html':'/studio/agent-guide.html#quick-tools'}>使用指南</a><a href="/studio/changelog.html">更新日志</a></nav><ThemeToggle/><CloudCreditsAccount showOfficialBilling={user.is_admin && adminEntry} account={studio.cloudAccount} loading={studio.accountLoading} error={studio.accountError} refresh={() => void studio.refreshAccount()} /><button className={`connection ${studio.connected ? 'connected' : ''}`} onClick={() => { if (!busy) void studio.connect(); }} disabled={studio.connecting || busy} title="重新连接图像服务"><span className={`connection-dot ${studio.connecting ? 'spinning' : ''}`} />{connectedLabel}</button>
+      <GlassTabs className="workspace-mode-switch" role="navigation" aria-label="创作模式" onKeyDown={event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const buttons = Array.from(event.currentTarget.querySelectorAll('button'));
+        const index = buttons.indexOf(event.target as HTMLButtonElement);
+        if (index < 0) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+          (index + (event.key === 'ArrowLeft' ? -1 : 1) + buttons.length) % buttons.length;
+        buttons[next].focus(); buttons[next].click();
+      }}>
+        <button aria-pressed={workspace === 'studio'} className={workspace === 'studio' ? 'active' : ''} onClick={event => void setWorkspace('studio', event.detail > 0)}>图片创作</button>
+        {videoConfig ? <button aria-pressed={workspace === 'video'} className={workspace === 'video' ? 'active' : ''} onClick={() => setWorkspace('video', false)}>视频创作</button> : null}
+        <button aria-pressed={workspace === 'agent'} className={workspace === 'agent' ? 'active' : ''} onClick={event => void setWorkspace('agent', event.detail > 0)}>Agent 创作</button>
+      </GlassTabs>
+      <div className="header-actions"><nav className="studio-doc-links" aria-label="帮助与更新"><a href={workspace==='agent'?'/studio/agent-guide.html':workspace==='video'?'/studio/agent-guide.html#studio-video':'/studio/agent-guide.html#quick-tools'}>使用指南</a><a href="/studio/changelog.html">更新日志</a></nav><ThemeToggle/>
+        {workspace !== 'video' && <>{!canManage && <CloudCreditsAccount account={studio.cloudAccount} loading={studio.accountLoading} error={studio.accountError} refresh={() => void studio.refreshAccount()} />}<button className={`connection ${studio.connected ? 'connected' : ''}`} onClick={() => { if (!busy) void studio.connect(); }} disabled={studio.connecting || busy} title="重新连接图像服务"><span className={`connection-dot ${studio.connecting ? 'spinning' : ''}`} />{connectedLabel}</button></>}
         <div className="studio-account">
-          {user.is_admin && adminEntry && <><ModelManagement /><AdminUsage /></>}
+          {canManage && <button ref={adminButton} type="button" className="account-usage-button" onClick={() => setAdminOpen(true)}><Icon name="settings" size={15} />管理中心</button>}
           <AccountMenu user={user} logout={logout} />
         </div>
       </div>
     </header>
-    {workspace === 'agent' ? <AgentWorkspace presetControls={studio.presetControls} cloudModels={studio.cloudModels} cloudConfigured={studio.cloudConfigured} onQuick={source=>setQuick({tool:'cutout',source})} compare={openBoard} user={user} client={studio.client} refreshAccount={studio.refreshAccount} /> : !studio.draftReady ? <div className="service-notice">正在恢复创作草稿…</div> : <div className={`studio-layout ${historyOpen ? '' : 'rail-closed'}`}>
-      <aside className="creation-rail" aria-label="创作记录侧栏"><button className="icon-button rail-toggle" title={historyOpen ? '收起创作记录' : '展开创作记录'} aria-label={historyOpen ? '收起创作记录' : '展开创作记录'} aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}><Icon name="panel" size={19}/></button>
-      <div hidden={!historyOpen}><History compare={openBoard} onQuick={source => setQuick({tool:'cutout',source})} isAdmin={user.is_admin || user.role === 'admin'} hideTask={async id => { await studio.hideTask(id,user.is_admin); await refreshEdits(); }} currentUserId={user.id} artworks={[...edits,...studio.history].sort((a,b) => (Date.parse(b.generatedAt ?? '')||0)-(Date.parse(a.generatedAt ?? '')||0))} cloudTasks={studio.cloudTasks} job={studio.job} loading={studio.loadingHistory} error={studio.historyError || editHistoryError} refresh={() => { void studio.refreshHistory(); void refreshEdits(); }} stop={() => void studio.stop()} reuse={async (artwork, signal)=>{
+    {videoNotice && <div className="service-notice video-access-notice" role="status">当前无法访问视频创作，已返回图片创作。<button type="button" onClick={() => setVideoNotice(false)}>关闭</button></div>}
+    {workspace === 'video' ? <Suspense fallback={<main aria-busy="true" aria-label="正在打开视频创作"/>}>
+      {videoConfig && <VideoWorkspace config={videoConfig} artworks={videoArtworks} incoming={videoImport}
+        consumeIncoming={key => setVideoImport(value => value?.key === key ? null : value)}
+        onCanvas={asset => { setWorkspace('studio', false); openBoard({ ...asset, kind: 'video' }); }}/>}
+    </Suspense> : workspace === 'agent' ? <AgentWorkspace presetControls={studio.presetControls} cloudModels={studio.cloudModels} cloudConfigured={studio.cloudConfigured} onQuick={source=>setQuick({tool:'cutout',source})} compare={openBoard} user={user} client={studio.client} refreshAccount={studio.refreshAccount} /> : !studio.draftReady ? <div className="service-notice">正在恢复创作草稿…</div> : <div className={`studio-layout${historyOpen ? '' : ' rail-closed'}`} data-history-instant={historyInstant || undefined}>
+      <aside className="creation-rail" aria-label="创作记录侧栏" onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || !historyOpen) return;
+        historyToggle.current?.focus();
+        setHistoryPanel({ open:false, instant:true });
+      }}>
+      <button ref={historyToggle} type="button" className="rail-toggle" title={historyOpen ? '收起创作记录' : '展开创作记录'} aria-label={historyOpen ? '收起创作记录' : '展开创作记录'} aria-expanded={historyOpen} aria-controls="studio-history-panel" onClick={event => setHistoryPanel({ open:!historyOpen, instant:event.detail === 0 })}><span className="rail-toggle-face"><Icon name="panel" size={19}/></span></button>
+      <div id="studio-history-panel" className="creation-rail-content" inert={!historyOpen}><History compare={openBoard} onVideo={videoConfig ? openVideo : undefined} onQuick={source => setQuick({tool:'cutout',source})} isAdmin={user.is_admin || user.role === 'admin'} hideTask={async id => { await studio.hideTask(id,user.is_admin); await refreshEdits(); }} currentUserId={user.id} artworks={artworks} cloudTasks={studio.cloudTasks} job={studio.job} loading={studio.loadingHistory} error={studio.historyError || editHistoryError} refresh={() => { void studio.refreshHistory(); void refreshEdits(); }} stop={() => void studio.stop()} reuse={async (artwork, signal)=>{
         await studio.reuse(artwork,signal);
         if(signal.aborted)return;
         setSurface('image');setTemplateNotice('');setPreviousPrompt(null);
-      }} addReference={addArtworkReference} /></div></aside>
+      }} addReference={addArtworkReference} addHistoryImages={addHistoryImages} /></div></aside>
       <main className="studio-content"><section className="creation-section" aria-labelledby="creation-title">
         {studio.draftError ? <div className="service-notice" role="status">{studio.draftError}</div> : null}
         <div className="title-pattern" aria-hidden="true" />
@@ -165,9 +282,9 @@ function Studio({ user, adminEntry, logout }: AuthWorkspace) {
           selectLocal={studio.selectLocal} selectCloud={studio.selectCloudModel} cloudModel={studio.cloudModel} localPolicy={studio.localPolicy} cloudModels={studio.cloudModels} cloudConfigured={studio.cloudConfigured} cloudCapabilityError={studio.cloudCapabilityError}
           creditQuote={studio.creditQuote} presetControls={studio.presetControls}
           polisher={<PromptPolisher client={studio.client} prompt={readablePrompt} setPrompt={value => studio.setPrompt(bindMentions(value, studio.references))} applyPrompt={studio.applyPolishedPrompt} aspectRatio={studio.settings.ratio} width={studio.settings.width} height={studio.settings.height} model={studio.cloudModel?.id ?? studio.settings.model} references={editing ? studio.references : []} referenceCount={editing ? studio.references.length : 0} referenceIds={editing ? studio.references.map(reference => reference.id).join(',') : ''} busy={busy} />}
-          generate={() => studio.generate(editing)} busy={busy} ready={studio.ready && studio.references.length>=studio.minReferences} />
+          generate={() => studio.generate(editing)} busy={busy} importingHistoryImages={importingHistoryImages} ready={studio.ready && studio.references.length>=studio.minReferences} />
         {studio.presetControls.error && <div className="service-notice" role="alert">{studio.presetControls.error}<button onClick={() => void studio.presetControls.read()}>重新读取</button></div>}
-        {(studio.polishing || studio.job && studio.job.phase !== 'complete') && <div className="composer-status"><GenerationStatus job={studio.polishing ? undefined : studio.job ?? undefined} preparation={studio.polishing ? (studio.references.length ? '结合参考图完善描述，完成后自动生成' : '完善描述，完成后自动生成') : undefined} stop={()=>void studio.stop()}/>{!busy && !historyOpen && <button className="quiet-button" onClick={()=>setHistoryOpen(true)}>查看创作记录</button>}</div>}
+        {(studio.polishing || studio.job && studio.job.phase !== 'complete') && <div className="composer-status"><GenerationStatus job={studio.polishing ? undefined : studio.job ?? undefined} preparation={studio.polishing ? (studio.references.length ? '结合参考图完善描述，完成后自动生成' : '完善描述，完成后自动生成') : undefined} stop={()=>void studio.stop()}/>{!busy && !historyOpen && <button className="quiet-button" onClick={event=>setHistoryPanel({ open:true, instant:event.detail === 0 })}>查看创作记录</button>}</div>}
         {studio.references.length<studio.minReferences && <p className="panel-note">此提示词还需 {studio.minReferences-studio.references.length} 张参考图。</p>}
         {editing && studio.references.length > 0 ? <p className="edit-notice">{IMAGE_UPLOAD_HINT}。较大原图会另建缩图作为生图参考；原尺寸精修请使用修图 Agent。</p> : null}
         {studio.error ? <div className="error-banner" role="alert"><span>{studio.error}</span><button className="icon-button" onClick={() => studio.setError('')} aria-label="关闭错误提示"><Icon name="close" size={15} /></button></div> : null}
@@ -185,11 +302,12 @@ function Studio({ user, adminEntry, logout }: AuthWorkspace) {
         </section>
         <ScenePresets currentPrompt={readablePrompt} apply={applyTemplate} />
         <div className="library-entry"><PromptLibrary referenceCount={studio.references.length} apply={chooseTemplate} /></div>
-        {templateNotice && <p className="panel-note template-notice" role="status">{templateNotice} <button onClick={()=>{setHistoryOpen(true);requestAnimationFrame(()=>document.querySelector<HTMLElement>('.rail-toggle')?.focus());}}>出图位置：创作记录</button></p>}
+        {templateNotice && <p className="panel-note template-notice" role="status">{templateNotice} <button onClick={event=>{setHistoryPanel({ open:true, instant:event.detail === 0 });historyToggle.current?.focus();}}>出图位置：创作记录</button></p>}
         {previousPrompt && previousPrompt.applied===studio.prompt && <button className="scene-add" onClick={()=>{studio.setTemplate(previousPrompt.before,previousPrompt.minimum);if(previousPrompt.added)studio.removeReference(previousPrompt.added);if(previousPrompt.geometry && previousPrompt.appliedRatio===studio.settings.ratio && previousPrompt.geometry.resolution===studio.settings.resolution)studio.setSettings(old=>({...old,...previousPrompt.geometry}));setPreviousPrompt(null);setTemplateNotice('');}}>撤销套用</button>}</>}
       </section>
     </main></div>}
     {quick && <QuickEdit compare={openBoard} switchTool={(tool,source) => setQuick({tool,source})} tool={quick.tool} initial={quick.source} close={() => {setQuick(null);void refreshEdits();}} />}
-    {project && <CompareBoard key={project.id} studio={studio} onEditComplete={refreshEdits} project={project} initial={board} close={() => {setProject(null);setBoard(null);}} />}
-  </div>;
+    {project && <CompareBoard key={project.id} studio={studio} videoAccess={Boolean(videoConfig)} onEditComplete={refreshEdits} project={project} initial={board} close={() => {setProject(null);setBoard(null);}} />}
+  </div>{managing && <AdminCenter videoAccessChanged={() => refreshVideoAccess.current()}
+    close={() => { setAdminOpen(false); requestAnimationFrame(() => adminButton.current?.focus()); }} />}</>;
 }

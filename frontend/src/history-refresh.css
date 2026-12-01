@@ -93,24 +93,17 @@ html body .artwork-backdrop > .modal.artwork-modal {
   background: var(--glass-control);
   color: var(--glass-accent);
 }
-.status-running svg { animation: spin 3s linear infinite; }
 .composer-status .status-text { flex: 1; min-width: 0; }
 .composer-status .status-text strong { display: flex; align-items: center; gap: 12px; color: var(--glass-ink); }
 .composer-status .status-text strong span { font-size: 12px; font-weight: 400; color: var(--glass-muted); }
 .composer-status .status-text p { margin-top: 6px; font-size: 12px; color: var(--glass-muted); }
 .composer-status .stop-button { flex-shrink: 0; }
-.generation-status .job-progress { overflow: hidden; height: 3px; margin-top: 12px; border-radius: 3px; background: var(--glass-line); }
-.generation-status .job-progress span { display: block; height: 100%; background: var(--glass-accent); }
-.generation-status .job-progress.is-indeterminate span { width: 30%; animation: job-pending 2s ease-in-out infinite; }
-@keyframes job-pending { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
+.generation-status .generation-meter { margin-top: 10px; }
 .history-section .cloud-task-list > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .history-section .cloud-task-list > div > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .history-section .cloud-task-list > div > span { line-height: 1.6; color: var(--glass-muted); }
 .history-section .cloud-task-list > div > header strong { color: var(--glass-ink); }
 .history-section .history-task-summary { margin-top: 20px; }
-@media (prefers-reduced-motion: reduce) {
-  .status-running svg, .generation-status .job-progress.is-indeterminate span { animation: none; }
-}
 
 .artwork-navigation {grid-column:1 / -1;position:sticky;top:0;z-index:3;display:flex;align-items:center;justify-content:center;gap:20px;padding:12px 76px;background:var(--studio-ground, var(--bg));border-bottom:1px solid var(--glass-line)}
 .artwork-navigation > span {min-width:65px;text-align:center;color:var(--glass-muted);font-size:13px;font-variant-numeric:tabular-nums}
@@ -132,3 +125,4 @@ html body .artwork-backdrop > .modal.artwork-modal {
 
 .artwork-detail .polished-prompt {margin:14px 0 20px}
 .artwork-detail .polished-prompt .detail-prompt {margin-top:10px;white-space:pre-wrap;font-size:13px;color:var(--glass-muted)}
+.history-video-action { margin: 6px 9px 0; }
