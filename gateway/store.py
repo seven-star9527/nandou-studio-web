@@ -77,6 +77,12 @@ class Store:
             if "video_access" not in columns:
                 self.db.execute("ALTER TABLE users ADD COLUMN video_access INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("ALTER TABLE users ADD COLUMN video_access_revision INTEGER NOT NULL DEFAULT 0")
+            if "nandou_identity" not in columns:
+                self.db.execute("ALTER TABLE users ADD COLUMN nandou_identity TEXT")
+            self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_users_nandou_identity
+                ON users(nandou_identity) WHERE nandou_identity IS NOT NULL""")
+            self.db.execute("""UPDATE users SET nandou_identity=email
+                WHERE nandou_identity IS NULL AND email LIKE 'nandou:%' AND role!='retired'""")
             task_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
             if "purged_at" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN purged_at REAL")
@@ -145,19 +151,126 @@ class Store:
         return result
 
     def hosted_user(self, organization_id, subject, name):
-        # Local registrations require an email. This identifier can only come from
-        # a verified platform identity and stays stable when a member is renamed.
+        """解析南斗身份对应的 Studio 账号（不按未验证邮箱自动合并；合并已有老账号须走密码验证）。"""
         identity = f"nandou:{organization_id}:{subject}"
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            account = self.user(identity)
-            if not account:
-                uid = uuid.uuid4().hex
-                self.db.execute("""INSERT INTO users(id,email,password_hash,role,swarm_id,created_at,name)
-                    VALUES(?,?,'hosted','user',?,?,?)""", (uid, identity, "nd_" + uid, time.time(), name))
-            elif account["name"] != name:
-                self.db.execute("UPDATE users SET name=? WHERE id=?", (name, account["id"]))
-            return self.user(identity)
+            account = self.one(
+                "SELECT * FROM users WHERE (nandou_identity=? OR email=?) AND role!='retired'",
+                (identity, identity),
+            )
+            if account:
+                updates = {}
+                if account.get("nandou_identity") != identity:
+                    updates["nandou_identity"] = identity
+                if account["password_hash"] == "hosted" and account["name"] != name:
+                    updates["name"] = name
+                if updates:
+                    self.db.execute(
+                        "UPDATE users SET " + ",".join(f"{k}=?" for k in updates) + " WHERE id=?",
+                        (*updates.values(), account["id"]),
+                    )
+                return self.one("SELECT * FROM users WHERE id=?", (account["id"],))
+
+            uid = uuid.uuid4().hex
+            self.db.execute(
+                """INSERT INTO users(id,email,password_hash,role,swarm_id,created_at,name,nandou_identity)
+                   VALUES(?,?,'hosted','user',?,?,?,?)""",
+                (uid, identity, "nd_" + uid, time.time(), name, identity),
+            )
+            return self.one("SELECT * FROM users WHERE id=?", (uid,))
+
+    def bind_existing_account(self, hosted_uid, target_id, ip):
+        """经原有 Studio 密码核验后，将南斗免登身份绑定至老账号，完整迁移任务、隐藏态、Agent 会话与预设。"""
+        now = time.time()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.one("SELECT * FROM users WHERE id=? AND role='user'", (hosted_uid,))
+            target = self.one("SELECT * FROM users WHERE id=? AND role='user'", (target_id,))
+            if not current or not target or current["id"] == target["id"]:
+                return None, "invalid_account"
+            identity = current.get("nandou_identity") or (current["email"] if str(current["email"]).startswith("nandou:") else None)
+            if not identity or current["password_hash"] != "hosted":
+                return None, "already_standalone"
+            if target.get("nandou_identity") and target["nandou_identity"] != identity:
+                return None, "target_already_bound"
+
+            self.db.execute("UPDATE tasks SET owner_id=? WHERE owner_id=?", (target["id"], current["id"]))
+            self.db.execute("UPDATE artifacts SET owner_id=? WHERE owner_id=?", (target["id"], current["id"]))
+            self.db.execute(
+                """INSERT OR IGNORE INTO task_visibility(viewer_id, task_id, hidden_at)
+                   SELECT ?, task_id, hidden_at FROM task_visibility WHERE viewer_id=?""",
+                (target["id"], current["id"]),
+            )
+            self.db.execute("DELETE FROM task_visibility WHERE viewer_id=?", (current["id"],))
+
+            # 合并生成预设列表（老账号预设优先保留，补充临时账号新增的不重复项）
+            cur_presets_row = self.one("SELECT entries FROM generation_presets WHERE owner_id=?", (current["id"],))
+            if cur_presets_row:
+                tgt_presets_row = self.one("SELECT entries FROM generation_presets WHERE owner_id=?", (target["id"],))
+                try:
+                    cur_entries = json.loads(cur_presets_row["entries"])
+                    tgt_entries = json.loads(tgt_presets_row["entries"]) if tgt_presets_row else []
+                    if isinstance(cur_entries, list) and isinstance(tgt_entries, list):
+                        seen_ids = {item.get("id") for item in tgt_entries if isinstance(item, dict) and item.get("id")}
+                        merged_entries = list(tgt_entries) + [
+                            item for item in cur_entries
+                            if isinstance(item, dict) and item.get("id") not in seen_ids
+                        ]
+                        self.db.execute(
+                            """INSERT INTO generation_presets(owner_id, entries) VALUES(?, ?)
+                               ON CONFLICT(owner_id) DO UPDATE SET entries=excluded.entries""",
+                            (target["id"], json.dumps(merged_entries, ensure_ascii=False)),
+                        )
+                except (ValueError, TypeError):
+                    pass
+                self.db.execute("DELETE FROM generation_presets WHERE owner_id=?", (current["id"],))
+
+            existing_tables = {
+                row["name"]
+                for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            for optional_owner_table in (
+                "agent_chats",
+                "studio_media",
+                "studio_quick_jobs",
+                "studio_compare_boards",
+                "studio_canvas_projects",
+            ):
+                if optional_owner_table in existing_tables:
+                    self.db.execute(
+                        f"UPDATE {optional_owner_table} SET owner_id=? WHERE owner_id=?",
+                        (target["id"], current["id"]),
+                    )
+            if "agent_memories" in existing_tables:
+                self.db.execute(
+                    """INSERT OR IGNORE INTO agent_memories(owner_id, text, updated_at)
+                       SELECT ?, text, updated_at FROM agent_memories WHERE owner_id=?""",
+                    (target["id"], current["id"]),
+                )
+                self.db.execute("DELETE FROM agent_memories WHERE owner_id=?", (current["id"],))
+
+            merged_video = 1 if (current.get("video_access") or target.get("video_access")) else 0
+            retired_email = f"retired:{current['id']}:{identity}"
+            self.db.execute(
+                "UPDATE users SET role='retired', email=?, nandou_identity=NULL WHERE id=?",
+                (retired_email, current["id"]),
+            )
+            self.db.execute("DELETE FROM login_sessions WHERE user_id=?", (current["id"],))
+            self.db.execute("DELETE FROM backend_sessions WHERE user_id=?", (current["id"],))
+            self.db.execute(
+                """UPDATE users
+                   SET nandou_identity=?,
+                       video_access=?,
+                       name=CASE WHEN name='' THEN ? ELSE name END
+                   WHERE id=?""",
+                (identity, merged_video, current["name"], target["id"]),
+            )
+            self.db.execute(
+                "INSERT INTO access_events(user_id,at,ip,event) VALUES(?,?,?,?)",
+                (target["id"], now, ip, f"nandou_bound_from:{current['id']}"),
+            )
+            return self.one("SELECT * FROM users WHERE id=?", (target["id"],)), None
 
     def bind_name(self, uid, name):
         with self.db:

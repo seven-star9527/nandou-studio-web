@@ -59,3 +59,10 @@
 **/*.sh
 **/.DS_Store
 **/Thumbs.db
+!/.github/
+!/.github/workflows/
+!/.github/workflows/ci.yml
+!/scripts/
+!/scripts/Update-StudioFromMain.ps1
+!/gateway/tests/
+!/gateway/tests/test_nandou_sso_binding.py

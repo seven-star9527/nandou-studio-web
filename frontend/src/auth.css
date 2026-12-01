@@ -8,10 +8,10 @@
 .app-header:has(.account-menu-panel){z-index:var(--layer-popover)}
 .account-menu .studio-account-identity{padding:7px 9px;border:1px solid var(--glass-line);border-radius:9px;color:var(--glass-ink)}
 .account-menu .studio-account-identity svg{flex-shrink:0;color:var(--glass-muted)}
-.account-menu-panel{display:grid;gap:3px;position:absolute;inset-inline-end:0;top:calc(100% + 8px);min-width:132px;padding:5px;transform-origin:top right}
+.account-menu-panel{display:grid;gap:3px;position:absolute;inset-inline-end:0;top:calc(100% + 8px);min-width:156px;padding:6px;transform-origin:top right;background:#192124f2;border:1px solid #9fd4da2b;box-shadow:0 18px 48px #0009}
 .account-menu-panel button{padding:8px 11px;border-radius:10px;text-align:start;color:var(--glass-ink);white-space:nowrap}
 .account-menu-panel button:hover,.account-menu-panel button:focus-visible{background:var(--glass-control)}
-.account-password-dialog{width:min(420px,calc(100vw - 32px))}
+.account-password-dialog{width:min(420px,calc(100vw - 32px));background:#182023f7;border:1px solid #9fd4da2e;box-shadow:0 28px 90px #000b}
 .account-password-dialog .form-field + .form-field{margin-top:12px}
 .account-password-dialog .auth-message{margin:12px 0}
 .account-password-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}

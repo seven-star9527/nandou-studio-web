@@ -110,7 +110,8 @@ def public_user(user):
         return None
     hosted = user["password_hash"] == "hosted"
     return {"id": user["id"], "email": "" if hosted else user["email"], "name": user["name"],
-            "role": user["role"], "is_admin": user["role"] == "admin", "hosted": hosted}
+            "role": user["role"], "is_admin": user["role"] == "admin", "hosted": hosted,
+            "nandou_bound": bool(user.get("nandou_identity"))}
 
 
 class Gateway:
@@ -498,9 +499,11 @@ class Gateway:
             return response
         if action == "reset":
             return error("请联系管理员领取一次性重置码。", 403, "reset_code_required")
-        if action not in {"register", "login", "recover", "change-password"}:
+        if action in {"register", "login", "recover", "change-password", "bind-existing"}:
+            pass
+        else:
             raise web.HTTPNotFound()
-        if action == "change-password" and not user:
+        if action in {"change-password", "bind-existing"} and not user:
             return error("请先登录。", 401, "authentication_required")
         now = time.monotonic()
         remote = request.remote or "unknown"
@@ -519,6 +522,8 @@ class Gateway:
             bucket.append(now)
         if action == "change-password":
             return await self.change_password(request, user, data, remote)
+        if action == "bind-existing":
+            return await self.bind_existing_studio_account(request, user, data, remote)
         email = str(data.get("email", "")).strip().lower()
         password = data.get("password")
         if not isinstance(password, str) or not 6 <= len(password) <= 256:
@@ -583,9 +588,10 @@ class Gateway:
         if (set(data) != {"organization_id", "ticket"} or data["organization_id"] != org
                 or not isinstance(ticket, str) or not 10 <= len(ticket) <= 256):
             return error(invalid, 401, "invalid_ticket")
+        verify_url = (os.getenv("NANDOU_VERIFY_URL") or "https://api.nandouai.cn/api/context/hosted-apps/verify-ticket").strip()
         try:
             async with self.client.post(
-                "https://api.nandouai.cn/api/context/hosted-apps/verify-ticket",
+                verify_url,
                 headers={"X-Hosted-App-Id": "nandou-studio", "X-Hosted-App-Secret": secret},
                 json={"organization_id": org, "ticket": ticket},
                 timeout=ClientTimeout(total=8), allow_redirects=False,
@@ -611,6 +617,35 @@ class Gateway:
         name = account_name(member.get("display_name")) or account_name(member.get("username")) or "南斗成员"
         account = self.store.hosted_user(org, subject, name)
         return self.sign_in_response(request, account, "nandou-sso")
+
+    async def bind_existing_studio_account(self, request, user, data, remote):
+        """供南斗免登进入的设计师绑定原有 Studio 邮箱账号，合并历史作品且后续永久免登。"""
+        if set(data) != {"account", "email", "password"}:
+            raise ValueError("invalid bind-existing parameters")
+        if data["account"] != user["id"]:
+            return error("当前账号已切换，请刷新页面。", 409)
+        if user["password_hash"] != "hosted" or not user.get("nandou_identity"):
+            return error("当前账号已绑定独立 Studio 账号，无需重复绑定。", 409)
+        target_email = str(data.get("email") or "").strip().lower()
+        password = data.get("password")
+        if len(target_email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", target_email):
+            return error("请输入原有的 Studio 邮箱账号。")
+        if not isinstance(password, str) or not 6 <= len(password) <= 256:
+            return error("请输入有效的原有账号密码。")
+        target = self.store.user(target_email)
+        if (not target or target["role"] != "user" or target["password_hash"] == "hosted"
+                or target["password_hash"].startswith("reset$")):
+            await asyncio.to_thread(password_hash, password)
+            return error("原有 Studio 邮箱或密码不正确。", 401)
+        if not await asyncio.to_thread(password_valid, password, target["password_hash"]):
+            return error("原有 Studio 邮箱或密码不正确。", 401)
+        bound, err_code = self.store.bind_existing_account(user["id"], target["id"], remote)
+        if err_code == "target_already_bound":
+            return error("该 Studio 邮箱账号已绑定其他南斗成员。", 409)
+        if not bound:
+            return error("绑定失败，请刷新页面后重试。", 409)
+        await self.close_sessions(user["id"])
+        return self.sign_in_response(request, bound, "nandou-bind")
 
     async def change_password(self, request, user, data, remote):
         if set(data) != {"account", "current_password", "password"}:
