@@ -30,6 +30,7 @@ export function quoteForSelection(record: { key: string; quote: CloudQuote } | n
   return record?.key === key && record.quote.model === model ? record.quote : null;
 }
 export function quoteLabel(quote: CloudQuote | null) {
+  if (quote?.kind === 'official') return 'Google 官方计费';
   if (!quote || quote.kind === 'unknown') return '积分待定';
   if (isCreditAmount(quote.credits_per_image)) return `约 ${formatCredits(quote.credits_per_image)} 积分/张`;
   if (isCreditAmount(quote.min_credits_per_image) && isCreditAmount(quote.max_credits_per_image) && quote.max_credits_per_image >= quote.min_credits_per_image)
@@ -38,6 +39,7 @@ export function quoteLabel(quote: CloudQuote | null) {
 }
 export function quoteExplanation(quote: CloudQuote | null) {
   if (!quote) return '当前规格的积分参考暂不可用，最终以供应商结算记录为准。';
+  if (quote.kind === 'official') return quote.label;
   const kind = quote.kind === 'output_reference' ? '输出参考：另有输入费用，此处不代表整任务总价。'
     : quote.kind === 'precharge_reference' ? '预留参考：最终按实际token结算，此处不保证最终总价。' : '当前规格没有可靠映射，积分待定。';
   return [quote.label, kind, quote.additional_input_cost_unknown ? '输入部分费用尚未确定。' : '', quote.stale ? '参考已过期，请刷新后核对。' : ''].filter(Boolean).join(' ');

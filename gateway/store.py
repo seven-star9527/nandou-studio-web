@@ -71,8 +71,16 @@ class Store:
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if "name" not in {row["name"] for row in self.db.execute("PRAGMA table_info(users)")}:
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(users)")}
+            if "name" not in columns:
                 self.db.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+            if "video_access" not in columns:
+                self.db.execute("ALTER TABLE users ADD COLUMN video_access INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE users ADD COLUMN video_access_revision INTEGER NOT NULL DEFAULT 0")
+            task_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
+            if "purged_at" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN purged_at REAL")
+                self.db.execute("ALTER TABLE tasks ADD COLUMN purge_finished_at REAL")
 
     def close(self):
         self.db.close()
@@ -87,13 +95,54 @@ class Store:
     def user(self, email):
         return self.one("SELECT * FROM users WHERE email=?", (email,))
 
-    def create_user(self, email, encoded, role="user", name=""):
+    def video_members(self):
+        return self.all("""SELECT id, name, role, CASE WHEN password_hash='hosted' THEN '' ELSE email END email,
+            password_hash='hosted' hosted, video_access enabled, video_access_revision revision
+            FROM users WHERE role!='retired' ORDER BY created_at, id""")
+
+    def set_video_access(self, changes, actor, ip):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for uid, _, revision in changes:
+                member = self.one("SELECT video_access_revision FROM users WHERE id=? AND role!='retired'", (uid,))
+                if not member:
+                    return "missing"
+                if member["video_access_revision"] != revision:
+                    return "conflict"
+            now = time.time()
+            for uid, enabled, _ in changes:
+                changed = self.db.execute("""UPDATE users SET video_access=?, video_access_revision=video_access_revision+1
+                    WHERE id=? AND video_access!=?""", (enabled, uid, enabled))
+                if not changed.rowcount:
+                    continue
+                action = "granted" if enabled else "revoked"
+                self.db.execute("INSERT INTO access_events(user_id,at,ip,event) VALUES(?,?,?,?)",
+                                (actor, now, ip, f"video_access_{action}:{uid}"))
+                if not enabled:
+                    self.db.execute("""UPDATE tasks SET status='failed', ended_at=?, seconds=?-started_at,
+                        record_json=json_set(record_json,'$.error','视频创作权限已收回，排队任务已停止。')
+                        WHERE owner_id=? AND kind='video' AND status='queued'""", (now, now, uid))
+
+    def _insert_user(self, email, encoded, role, name, now):
         uid = uuid.uuid4().hex
         swarm_id = "local" if role == "admin" else "nd_" + uid
+        self.db.execute("INSERT INTO users(id,email,password_hash,role,swarm_id,created_at,name) VALUES(?,?,?,?,?,?,?)",
+                        (uid, email, encoded, role, swarm_id, now, name))
+        return uid
+
+    def create_user(self, email, encoded, role="user", name=""):
         with self.db:
-            self.db.execute("INSERT INTO users(id,email,password_hash,role,swarm_id,created_at,name) VALUES(?,?,?,?,?,?,?)",
-                            (uid, email, encoded, role, swarm_id, time.time(), name))
+            self._insert_user(email, encoded, role, name, time.time())
         return self.user(email)
+
+    def invite_user(self, email, name, actor, ip):
+        now = time.time()
+        with self.db:
+            uid = self._insert_user(email, f"reset${uuid.uuid4().hex}", "user", name, now)
+            result = self._set_password_reset(uid, now)
+            self.db.execute("INSERT INTO access_events(user_id,at,ip,event) VALUES(?,?,?,?)",
+                            (actor, now, ip, f"account_created:{uid}"))
+        return result
 
     def hosted_user(self, organization_id, subject, name):
         # Local registrations require an email. This identifier can only come from
@@ -116,7 +165,7 @@ class Store:
             return self.one("SELECT * FROM users WHERE id=?", (uid,))
 
     def session(self, token):
-        return self.one("SELECT u.* FROM login_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?",
+        return self.one("SELECT u.* FROM login_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.role!='retired'",
                         (token_hash(token), time.time())) if token else None
 
     def login(self, uid):
@@ -145,10 +194,16 @@ class Store:
                             (uid, now, ip, "password_changed"))
         return True
 
-    def issue_password_reset(self, uid, actor, ip):
+    def _set_password_reset(self, uid, now):
         code = secrets.token_urlsafe(24)
-        now = time.time()
         expires_at = now + 30 * 60
+        self.db.execute("""INSERT INTO password_resets(user_id,code_hash,expires_at) VALUES(?,?,?)
+            ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at""",
+                        (uid, token_hash(code), expires_at))
+        return {"code": code, "expires_at": expires_at}
+
+    def issue_password_reset(self, uid, actor, ip):
+        now = time.time()
         with self.db:
             updated = self.db.execute("UPDATE users SET password_hash=? WHERE id=? AND role!='admin' AND password_hash!='hosted'",
                                       (f"reset${uuid.uuid4().hex}", uid))
@@ -156,12 +211,10 @@ class Store:
                 return None
             self.db.execute("DELETE FROM login_sessions WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM backend_sessions WHERE user_id=?", (uid,))
-            self.db.execute("""INSERT INTO password_resets(user_id,code_hash,expires_at) VALUES(?,?,?)
-                ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at""",
-                            (uid, token_hash(code), expires_at))
+            result = self._set_password_reset(uid, now)
             self.db.execute("INSERT INTO access_events(user_id,at,ip,event) VALUES(?,?,?,?)",
                             (actor, now, ip, f"password_reset_issued:{uid}"))
-        return {"code": code, "expires_at": expires_at}
+        return result
 
     def password_reset_valid(self, uid, code):
         row = self.one("SELECT code_hash FROM password_resets WHERE user_id=? AND expires_at>?", (uid, time.time()))
@@ -207,7 +260,7 @@ class Store:
         return self.one("SELECT t.*,u.email owner_email,u.name owner_name,v.hidden_at FROM tasks t JOIN users u ON u.id=t.owner_id LEFT JOIN task_visibility v ON v.task_id=t.id AND v.viewer_id=t.owner_id WHERE t.id=?", (tid,))
 
     def task_visible(self, task, user):
-        return bool(task and (user["role"] == "admin" or task["owner_id"] == user["id"] and not task.get("hidden_at")))
+        return bool(task and not task.get("purged_at") and (user["role"] == "admin" or task["owner_id"] == user["id"] and not task.get("hidden_at")))
 
     def update_task(self, tid, **fields):
         allowed = {"model", "status", "requested", "completed", "started_at", "ended_at", "seconds", "credits", "record_json"}
@@ -233,12 +286,13 @@ class Store:
                             (url, tid, owner, str(disk_path), metadata, time.time()))
 
     def visible_artifact(self, url, user):
-        row = self.one("SELECT a.*,v.hidden_at FROM artifacts a LEFT JOIN task_visibility v ON v.task_id=a.task_id AND v.viewer_id=a.owner_id WHERE a.url=?", (url,))
+        row = self.one("""SELECT a.*,v.hidden_at FROM artifacts a JOIN tasks t ON t.id=a.task_id
+            LEFT JOIN task_visibility v ON v.task_id=a.task_id AND v.viewer_id=a.owner_id WHERE a.url=? AND t.purged_at IS NULL""", (url,))
         return row if row and (user["role"] == "admin" or row["owner_id"] == user["id"] and not row["hidden_at"]) else None
 
     def hide(self, tid, user):
         task = self.task(tid)
-        if not task or task["owner_id"] != user["id"]:
+        if not task or task["purged_at"] or task["owner_id"] != user["id"]:
             return "not_found"
         if task["status"] not in TERMINAL:
             return "active"
@@ -259,12 +313,12 @@ class Store:
     def overview(self):
         users = self.all("""SELECT u.id,CASE WHEN u.password_hash='hosted' THEN '' ELSE u.email END email,
           u.password_hash='hosted' hosted,u.name,u.role,u.created_at,u.last_seen,u.last_ip,
-          COUNT(t.id) tasks,COALESCE(SUM(t.completed),0) images,
+          COUNT(t.id) tasks,COALESCE(SUM(CASE WHEN t.kind<>'video' THEN t.completed ELSE 0 END),0) images,
           CASE WHEN COUNT(t.id)=0 THEN 0 WHEN COUNT(t.credits)<COUNT(t.id) THEN NULL ELSE SUM(t.credits) END credits
-          FROM users u LEFT JOIN tasks t ON t.owner_id=u.id GROUP BY u.id ORDER BY u.created_at""")
-        tasks = self.all("""SELECT t.id,CASE WHEN u.password_hash='hosted' THEN '' ELSE u.email END owner_email,u.name owner_name,u.role owner_role,t.model,t.status,t.requested,t.completed,t.started_at,t.seconds,t.credits,v.hidden_at
+          FROM users u LEFT JOIN tasks t ON t.owner_id=u.id WHERE u.role!='retired' GROUP BY u.id ORDER BY u.created_at""")
+        tasks = self.all("""SELECT t.id,CASE WHEN u.password_hash='hosted' OR u.role='retired' THEN '' ELSE u.email END owner_email,u.name owner_name,u.role owner_role,t.kind,t.model,t.status,t.requested,t.completed,t.started_at,t.seconds,t.credits,v.hidden_at,t.purged_at,t.purge_finished_at
           FROM tasks t JOIN users u ON u.id=t.owner_id LEFT JOIN task_visibility v ON v.task_id=t.id AND v.viewer_id=t.owner_id ORDER BY t.started_at DESC""")
-        summary = {"users": len(users), "tasks": len(tasks), "images": sum(t["completed"] for t in tasks),
+        summary = {"users": len(users), "tasks": len(tasks), "images": sum(t["completed"] for t in tasks if t["kind"] != "video"),
                    "credits": None if any(t["credits"] is None for t in tasks) else sum(t["credits"] for t in tasks)}
         return {"summary": summary, "users": users, "tasks": tasks,
                 "access_events": self.all("SELECT e.at,e.ip,e.event,u.email FROM access_events e LEFT JOIN users u ON u.id=e.user_id ORDER BY e.at DESC LIMIT 300")}

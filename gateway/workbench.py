@@ -76,7 +76,8 @@ class Workbench:
 
     def media(self, uid, mid):
         row = self.store.one("""SELECT m.* FROM studio_media m LEFT JOIN task_visibility v
-          ON v.task_id=m.id AND v.viewer_id=m.owner_id WHERE m.id=? AND m.owner_id=? AND v.hidden_at IS NULL""", (mid, uid))
+          ON v.task_id=m.id AND v.viewer_id=m.owner_id LEFT JOIN tasks t ON t.id=m.id AND t.owner_id=m.owner_id
+          WHERE m.id=? AND m.owner_id=? AND v.hidden_at IS NULL AND t.purged_at IS NULL""", (mid, uid))
         if not row:
             raise web.HTTPNotFound()
         return row
@@ -103,7 +104,8 @@ class Workbench:
             if len(parts) != 4:
                 raise web.HTTPNotFound()
             task = self.store.task(parts[2])
-            if not self.store.task_visible(task, user) or task['hidden_at']:
+            if (not self.store.task_visible(task, user) or task['hidden_at']
+                    or (task['kind'] == 'video' and not self.g.video.member_access(user))):
                 raise web.HTTPNotFound()
             if not any(entry['url'] == url for entry in task_references(self.g.root, parts[2])):
                 raise web.HTTPNotFound()
@@ -320,9 +322,10 @@ class Workbench:
             return web.json_response(self.store.public_task(json.loads(task['record_json']),task))
         if route == 'history' and request.method == 'GET':
             rows = self.store.all("""SELECT m.*,q.created_at,q.source original,u.email,u.name owner_name,v.hidden_at FROM studio_quick_jobs q
-                JOIN studio_media m ON q.id=m.id JOIN users u ON m.owner_id=u.id
+                JOIN studio_media m ON q.id=m.id JOIN users u ON m.owner_id=u.id JOIN tasks t ON t.id=q.id
                 LEFT JOIN task_visibility v ON v.task_id=m.id AND v.viewer_id=m.owner_id
-                WHERE (? OR (m.owner_id=? AND v.hidden_at IS NULL)) ORDER BY q.created_at DESC LIMIT 100""",(user['role']=='admin',user['id']))
+                WHERE t.purged_at IS NULL AND u.role!='retired' AND (? OR (m.owner_id=? AND v.hidden_at IS NULL))
+                ORDER BY q.created_at DESC LIMIT 100""",(user['role']=='admin',user['id']))
             return private_history(request, user, [{'id':r['id'],'taskId':r['id'],'ownerId':r['owner_id'],'ownerEmail':r['email'],'ownerName':r['owner_name'],
                 'hiddenAt':str(r['hidden_at']) if r['hidden_at'] else None,'url':MEDIA+r['id'],'source':'quick',
                 'originalUrl':r['original'] if r['owner_id']==user['id'] else None,
@@ -356,7 +359,7 @@ class Workbench:
             task = self.store.task(mid)
             if user['role'] == 'admin' and task and task['kind']=='quick':
                 path = self.root / task['owner_id'] / (mid+'.png')
-                if not path.is_file():
+                if task['purged_at'] or not path.is_file():
                     raise web.HTTPNotFound()
             else:
                 path = self.source(user,MEDIA + mid)

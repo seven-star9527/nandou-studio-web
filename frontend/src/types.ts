@@ -97,7 +97,7 @@ export interface CloudAccount {
 export interface CloudAnimation { output_format?: CloudFormat; frame_count?: number; frame_duration_ms?: number; }
 export interface CloudQuoteRequest extends CloudAnimation { model: string; size: string; resolution: string; quality?: string; n: number; prompt?: string; operation?: 'edit' | 'generate'; }
 export interface CloudQuote {
-  model: string; kind: 'output_reference' | 'precharge_reference' | 'unknown';
+  model: string; kind: 'output_reference' | 'precharge_reference' | 'official' | 'unknown';
   credits_per_image: number | null; min_credits_per_image: number | null; max_credits_per_image: number | null;
   credits_total_reference: number | null; source: string; captured_at: string | null; stale: boolean;
   label: string; additional_input_cost_unknown: boolean;

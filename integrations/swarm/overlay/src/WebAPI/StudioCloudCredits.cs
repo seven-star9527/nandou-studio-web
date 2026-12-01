@@ -170,6 +170,14 @@ public static partial class StudioCloudAPI
         try { ValidateRequest(input, Capabilities); }
         catch (Exception e) when (e is ArgumentException or FormatException) { return Error(e.Message); }
         string model = (string)input["model"];
+        if (GeminiKey(model).Length > 0)
+            return new JObject
+            {
+                ["model"] = model, ["kind"] = "official", ["label"] = "由 Google AI Studio 官方项目计费，Studio 积分不扣减。",
+                ["credits_per_image"] = null, ["min_credits_per_image"] = null, ["max_credits_per_image"] = null,
+                ["credits_total_reference"] = null, ["source"] = "https://aistudio.google.com/docs/billing",
+                ["captured_at"] = null, ["stale"] = false, ["additional_input_cost_unknown"] = false
+            };
         var gate = PriceLocks.GetOrAdd(model, _ => new(1, 1));
         await gate.WaitAsync();
         try

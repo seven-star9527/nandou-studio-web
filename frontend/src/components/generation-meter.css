@@ -1,0 +1,30 @@
+.generation-meter {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--glass-line);
+}
+
+.generation-meter > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--glass-accent);
+  transform-origin: left center;
+}
+
+.generation-meter.is-pending > span {
+  width: 24%;
+  opacity: .64;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .generation-meter:not(.is-pending) > span { transition: transform 200ms var(--ease-out); }
+  .generation-meter.is-pending > span { animation: generation-meter-travel 1.45s linear 2; }
+}
+
+@keyframes generation-meter-travel {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(420%); }
+}

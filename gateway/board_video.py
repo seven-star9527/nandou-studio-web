@@ -64,6 +64,8 @@ async def upload_video(workbench, request, user):
 
 
 def video_source(workbench, user, url):
+    if isinstance(url, str) and url.startswith('/studio-agent/workbench/video/media/') and workbench.g.video.enabled:
+        return workbench.g.video.board_source(user, url)
     if not isinstance(url, str) or not url.startswith(VIDEO_ROUTE):
         raise web.HTTPNotFound()
     mid = uuid.UUID(url[len(VIDEO_ROUTE):]).hex
